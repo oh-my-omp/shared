@@ -115,8 +115,10 @@ async function returnsRenderMethod(checker: Checker, renderer: Node): Promise<bo
 	for (const signature of await signaturesOf(checker, renderer)) {
 		const returned = await checker.getReturnTypeOfSignature(signature);
 		if (returned === undefined) continue;
-		for (const part of await constituents(await awaited(checker, returned))) {
-			if ((await checker.getPropertyOfType(part, "render")) !== undefined) return true;
+		for (const member of await constituents(returned)) {
+			for (const part of await constituents(await awaited(checker, member))) {
+				if ((await checker.getPropertyOfType(part, "render")) !== undefined) return true;
+			}
 		}
 	}
 	return false;

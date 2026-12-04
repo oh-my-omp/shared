@@ -61,6 +61,7 @@ const FILES: Readonly<Record<string, string>> = {
 		"export async function open(ctx: ExtensionContext): Promise<void> {",
 		"\tawait ctx.ui.custom<void>(async () => new Preview());",
 		'\tawait ctx.ui.custom<void>(() => "done");',
+		'\tawait ctx.ui.custom<void>((): Promise<Preview> | string => "later");',
 		"}",
 	].join("\n"),
 	"test/widgets.test.ts": [
@@ -135,6 +136,13 @@ describe("native-render gate", () => {
 				renderer: "custom",
 				text: "ctx.ui.custom<void>(async () => new Preview())",
 			},
+			{
+				kind: "renderer-rows",
+				file: "src/messages.ts",
+				line: 15,
+				renderer: "custom",
+				text: 'ctx.ui.custom<void>((): Promise<Preview> | string => "later")',
+			},
 			{ kind: "renderer-rows", file: "src/tools.ts", line: 10, renderer: "renderCall", text: "renderCall: () => rows" },
 			{
 				kind: "renderer-rows",
@@ -160,7 +168,7 @@ describe("native-render gate", () => {
 			written.failures
 				.filter((failure) => failure.kind === "widget-string-array" || failure.kind === "renderer-rows")
 				.map((failure) => failure.stage),
-		).toEqual(Array(8).fill("ast-gates"));
+		).toEqual(Array(9).fill("ast-gates"));
 	});
 
 	test("leaves test files and non-production files out of both rules", () => {
