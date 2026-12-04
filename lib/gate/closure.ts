@@ -11,7 +11,7 @@ import {
 	isNoSubstitutionTemplateLiteral,
 	isStringLiteral,
 } from "typescript/unstable/ast/is";
-import type { GatedShape, OmpLoaded, SourceSet } from "./model.ts";
+import type { OmpEntries, OmpLoaded, SourceSet } from "./model.ts";
 import type { TsProject } from "./ts-project.ts";
 
 type Reference = { readonly kind: "literal"; readonly node: Node; readonly text: string } | { readonly kind: "computed" };
@@ -20,17 +20,15 @@ const NODE_MODULES = `${path.sep}node_modules${path.sep}`;
 
 export async function ompLoadedSources(input: {
 	readonly root: string;
-	readonly shape: GatedShape;
+	readonly entries: OmpEntries;
 	readonly sources: SourceSet;
 	readonly project: TsProject;
 }): Promise<OmpLoaded> {
-	switch (input.shape.kind) {
-		case "config-bundle":
-		case "shared-source":
+	switch (input.entries.kind) {
+		case "every-source":
 			return { kind: "every-source" };
-		case "plugin-single":
-		case "plugin-multi":
-			return entryClosure(input.root, input.shape.entries, input.sources, input.project);
+		case "manifest-entries":
+			return entryClosure(input.root, input.entries.entries, input.sources, input.project);
 	}
 }
 

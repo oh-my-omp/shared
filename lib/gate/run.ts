@@ -18,7 +18,7 @@ import {
 	stageOf,
 } from "./model.ts";
 import { checkNativeRender } from "./render.ts";
-import { collectSources, deriveShape } from "./scope.ts";
+import { collectSources, deriveShape, ompEntries } from "./scope.ts";
 import type { TsHost } from "./ts-project.ts";
 import { openTsHost } from "./ts-project.ts";
 import { checkUpstreamExports } from "./upstream.ts";
@@ -92,10 +92,10 @@ export async function runGate(root: string, manifest: Manifest | undefined): Pro
 			nonProduction: [],
 		};
 	}
-	const sources = await collectSources(root, shape);
+	const [sources, entries] = await Promise.all([collectSources(root, shape), ompEntries(root, shape)]);
 	const host = openTsHost(root);
 	try {
-		const upstream = await checkUpstreamExports({ root, shape, manifest, sources, host });
+		const upstream = await checkUpstreamExports({ root, entries, manifest, sources, host });
 		const gates = await astGates(root, shape, sources, host);
 		return {
 			root,

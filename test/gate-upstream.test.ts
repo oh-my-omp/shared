@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Manifest, parseManifest } from "../lib/deps.ts";
-import type { GatedShape } from "../lib/gate/model.ts";
+import type { OmpEntries } from "../lib/gate/model.ts";
 import { openTsHost } from "../lib/gate/ts-project.ts";
 import { checkUpstreamExports } from "../lib/gate/upstream.ts";
 
@@ -53,7 +53,7 @@ const UNMANIFESTED = write(
 	[`import { z } from "@oh-my-pi/omptype/zod";`, `import "@oh-my-pi/pi-wire";`, ``].join("\n"),
 );
 
-const EVERY_SOURCE: GatedShape = { kind: "shared-source" };
+const EVERY_SOURCE: OmpEntries = { kind: "every-source" };
 
 const host = openTsHost(root);
 const declared = manifestFor({ devDependencies: { "@oh-my-pi/omptype": "latest" } });
@@ -105,7 +105,7 @@ const SPLIT_MISSING = write(
 	`import { nothing } from "@oh-my-pi/pi-coding-agent/no-such-module";\nexport const value = nothing;\n`,
 	split,
 );
-const SPLIT_SHAPE: GatedShape = { kind: "plugin-single", entries: ["src/extension/index.ts"] };
+const SPLIT_ENTRIES: OmpEntries = { kind: "manifest-entries", entries: ["src/extension/index.ts"] };
 const splitHost = openTsHost(split);
 const splitDeclared = manifestFor({ dependencies: { "@oh-my-pi/pi-coding-agent": "latest" } });
 
@@ -136,7 +136,7 @@ describe("checkUpstreamExports", () => {
 	test("accepts the bundled root shim, declared wildcard subpaths and type-only imports", async () => {
 		const result = await checkUpstreamExports({
 			root,
-			shape: EVERY_SOURCE,
+			entries: EVERY_SOURCE,
 			manifest: declared,
 			sources: sources([PASSING]),
 			host,
@@ -147,7 +147,7 @@ describe("checkUpstreamExports", () => {
 	test("separates bundled subpaths, undeclared packages and absent symbols, reporting non-production sites apart", async () => {
 		const result = await checkUpstreamExports({
 			root,
-			shape: EVERY_SOURCE,
+			entries: EVERY_SOURCE,
 			manifest: declared,
 			sources: sources([BROKEN], [INTERNAL]),
 			host,
@@ -201,7 +201,7 @@ describe("checkUpstreamExports", () => {
 		write(UNMANIFESTED, `import { z } from "@oh-my-pi/omptype/zod";\nimport "@oh-my-pi/pi-wire";\n`, isolated);
 		const result = await checkUpstreamExports({
 			root: isolated,
-			shape: EVERY_SOURCE,
+			entries: EVERY_SOURCE,
 			manifest: declared,
 			sources: sources([UNMANIFESTED]),
 			host,
@@ -229,7 +229,7 @@ describe("checkUpstreamExports", () => {
 			expect(
 				await checkUpstreamExports({
 					root: nodeNext,
-					shape: EVERY_SOURCE,
+					entries: EVERY_SOURCE,
 					manifest: undefined,
 					sources: sources(["index.ts"]),
 					host: nodeNextHost,
@@ -247,7 +247,7 @@ describe("checkUpstreamExports", () => {
 	test("rejects every non-bundled @oh-my-pi package when no manifest declares it", async () => {
 		const result = await checkUpstreamExports({
 			root,
-			shape: EVERY_SOURCE,
+			entries: EVERY_SOURCE,
 			manifest: undefined,
 			sources: sources([UNMANIFESTED]),
 			host,
@@ -275,7 +275,7 @@ describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () =>
 	test("checks a source only the bin reaches as an ordinary declared package and keeps the module table for the entry's closure", async () => {
 		const result = await checkUpstreamExports({
 			root: split,
-			shape: SPLIT_SHAPE,
+			entries: SPLIT_ENTRIES,
 			manifest: splitDeclared,
 			sources: sources([SPLIT_ENTRY, SPLIT_LOADED, SPLIT_STANDALONE]),
 			host: splitHost,
@@ -296,7 +296,7 @@ describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () =>
 	test("fails a bin-only import of an undeclared package and of a subpath the installed package lacks", async () => {
 		const result = await checkUpstreamExports({
 			root: split,
-			shape: SPLIT_SHAPE,
+			entries: SPLIT_ENTRIES,
 			manifest: splitDeclared,
 			sources: sources([SPLIT_ENTRY, SPLIT_LOADED, SPLIT_MISSING, SPLIT_UNDECLARED]),
 			host: splitHost,
@@ -323,7 +323,7 @@ describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () =>
 	test("keeps a bin source out of the closure when the entry imports it with import type only", async () => {
 		const result = await checkUpstreamExports({
 			root: split,
-			shape: { kind: "plugin-single", entries: ["src/extension/typed.ts"] },
+			entries: { kind: "manifest-entries", entries: ["src/extension/typed.ts"] },
 			manifest: splitDeclared,
 			sources: sources([SPLIT_TYPED, SPLIT_STANDALONE]),
 			host: splitHost,
@@ -334,7 +334,7 @@ describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () =>
 	test("treats every production source as omp-loaded when the entry's closure imports a computed specifier", async () => {
 		const result = await checkUpstreamExports({
 			root: split,
-			shape: { kind: "plugin-single", entries: ["src/extension/dynamic.ts"] },
+			entries: { kind: "manifest-entries", entries: ["src/extension/dynamic.ts"] },
 			manifest: splitDeclared,
 			sources: sources([SPLIT_DYNAMIC, SPLIT_STANDALONE]),
 			host: splitHost,

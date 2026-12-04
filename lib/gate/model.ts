@@ -13,6 +13,8 @@ export type SourceSet = {
 	readonly tests: readonly string[];
 };
 
+export type OmpEntries = { readonly kind: "every-source" } | { readonly kind: "manifest-entries"; readonly entries: readonly string[] };
+
 export type OmpLoaded = { readonly kind: "every-source" } | { readonly kind: "entry-closure"; readonly files: ReadonlySet<string> };
 
 export type HostPackage = { readonly name: string; readonly version: string };

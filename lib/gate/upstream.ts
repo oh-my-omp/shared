@@ -15,7 +15,7 @@ import {
 } from "typescript/unstable/ast/is";
 import { DEPENDENCY_SECTIONS, type Manifest } from "../deps.ts";
 import { ompLoadedSources } from "./closure.ts";
-import type { GatedShape, ImportSite, OmpLoaded, SourceSet, UpstreamFailure } from "./model.ts";
+import type { ImportSite, OmpEntries, OmpLoaded, SourceSet, UpstreamFailure } from "./model.ts";
 import { lineOf, type TsHost, type TsProject } from "./ts-project.ts";
 
 const HOST_SCOPE = "@oh-my-pi/";
@@ -57,7 +57,7 @@ type Bundling = { readonly kind: "module-table"; readonly table: Table; readonly
 
 export async function checkUpstreamExports(input: {
 	readonly root: string;
-	readonly shape: GatedShape;
+	readonly entries: OmpEntries;
 	readonly manifest: Manifest | undefined;
 	readonly sources: SourceSet;
 	readonly host: TsHost;
@@ -69,7 +69,7 @@ export async function checkUpstreamExports(input: {
 		tests: input.sources.tests,
 	};
 	const project = await host.open([...sources.production, ...sources.nonProduction]);
-	const loaded = await ompLoadedSources({ root, shape: input.shape, sources: input.sources, project });
+	const loaded = await ompLoadedSources({ root, entries: input.entries, sources: input.sources, project });
 	const ompLoaded = input.sources.production.filter((file) => loadedByOmp(loaded, file)).length;
 	const productionSites = await collectSites(root, project, sources.production);
 	const ompSites = productionSites.filter((site) => loadedByOmp(loaded, site.file));
