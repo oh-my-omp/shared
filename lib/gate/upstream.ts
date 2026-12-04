@@ -14,7 +14,8 @@ import {
 	isStringLiteral,
 } from "typescript/unstable/ast/is";
 import { DEPENDENCY_SECTIONS, type Manifest } from "../deps.ts";
-import type { ImportSite, SourceSet, UpstreamFailure } from "./model.ts";
+import { ompLoadedSources } from "./closure.ts";
+import type { GatedShape, ImportSite, OmpLoaded, SourceSet, UpstreamFailure } from "./model.ts";
 import { lineOf, type TsHost, type TsProject } from "./ts-project.ts";
 
 const HOST_SCOPE = "@oh-my-pi/";
@@ -52,12 +53,15 @@ type TableLoad =
 
 type Resolution = { readonly ok: true; readonly path: string } | { readonly ok: false; readonly reason: string };
 
+type Bundling = { readonly kind: "module-table"; readonly table: Table; readonly piManifest: string } | { readonly kind: "ordinary" };
+
 export async function checkUpstreamExports(input: {
 	readonly root: string;
+	readonly shape: GatedShape;
 	readonly manifest: Manifest | undefined;
 	readonly sources: SourceSet;
 	readonly host: TsHost;
-}): Promise<{ readonly failures: UpstreamFailure[]; readonly nonProduction: UpstreamFailure[] }> {
+}): Promise<{ readonly failures: UpstreamFailure[]; readonly nonProduction: UpstreamFailure[]; readonly ompLoaded: number }> {
 	const { root, manifest, host } = input;
 	const sources: SourceSet = {
 		production: input.sources.production.map((file) => path.join(root, file)),
@@ -65,28 +69,43 @@ export async function checkUpstreamExports(input: {
 		tests: input.sources.tests,
 	};
 	const project = await host.open([...sources.production, ...sources.nonProduction]);
+	const loaded = await ompLoadedSources({ root, shape: input.shape, sources: input.sources, project });
+	const ompLoaded = input.sources.production.filter((file) => loadedByOmp(loaded, file)).length;
 	const productionSites = await collectSites(root, project, sources.production);
+	const ompSites = productionSites.filter((site) => loadedByOmp(loaded, site.file));
+	const standaloneSites = productionSites.filter((site) => !loadedByOmp(loaded, site.file));
 	const otherSites = await collectSites(root, project, sources.nonProduction);
 	const failures: UpstreamFailure[] = [];
 	const nonProduction: UpstreamFailure[] = [];
 	const targets = new Map<string, string>();
-	if (productionSites.some((site) => site.value) || otherSites.some((site) => site.value)) {
-		const loaded = await loadModuleTable(root);
-		if (!loaded.ok) return { failures: [{ kind: "module-table-unavailable", reason: loaded.reason }], nonProduction: [] };
-		classifyValueSites(productionSites, loaded.table, loaded.piManifest, manifest, root, failures, targets);
-		classifyValueSites(otherSites, loaded.table, loaded.piManifest, manifest, root, nonProduction);
+	if (ompSites.some((site) => site.value) || otherSites.some((site) => site.value)) {
+		const table = await loadModuleTable(root);
+		if (!table.ok) return { failures: [{ kind: "module-table-unavailable", reason: table.reason }], nonProduction: [], ompLoaded };
+		const bundling: Bundling = { kind: "module-table", table: table.table, piManifest: table.piManifest };
+		classifyValueSites(ompSites, bundling, manifest, root, failures, targets);
+		classifyValueSites(otherSites, bundling, manifest, root, nonProduction);
 	}
+	classifyValueSites(standaloneSites, { kind: "ordinary" }, manifest, root, failures, targets);
 	await checkSymbols({ root, project, host, productionSites, targets, failures });
 	return {
 		failures: failures.sort(compareFailures),
 		nonProduction: nonProduction.sort(compareFailures),
+		ompLoaded,
 	};
+}
+
+function loadedByOmp(loaded: OmpLoaded, file: string): boolean {
+	switch (loaded.kind) {
+		case "every-source":
+			return true;
+		case "entry-closure":
+			return loaded.files.has(file);
+	}
 }
 
 function classifyValueSites(
 	sites: readonly Site[],
-	table: Table,
-	piManifest: string,
+	bundling: Bundling,
 	manifest: Manifest | undefined,
 	root: string,
 	bucket: UpstreamFailure[],
@@ -97,13 +116,13 @@ function classifyValueSites(
 		if (!site.value) continue;
 		const [scope, name] = site.specifier.split("/");
 		const packageName = name === undefined ? site.specifier : `${scope}/${name}`;
-		if (BUNDLED_PACKAGES[packageName] === true) {
-			const importSpecifier = table.get(site.specifier);
+		if (BUNDLED_PACKAGES[packageName] === true && bundling.kind === "module-table") {
+			const importSpecifier = bundling.table.get(site.specifier);
 			if (importSpecifier === undefined) {
 				bucket.push({ kind: "unbundled-subpath", site: importSite(site), package: packageName });
 				continue;
 			}
-			const resolved = resolveTarget(importSpecifier, piManifest, root);
+			const resolved = resolveTarget(importSpecifier, bundling.piManifest, root);
 			if (!resolved.ok) {
 				bucket.push({ kind: "unresolved-target", site: importSite(site), reason: resolved.reason });
 				continue;

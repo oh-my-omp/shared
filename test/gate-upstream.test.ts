@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Manifest, parseManifest } from "../lib/deps.ts";
+import type { GatedShape } from "../lib/gate/model.ts";
 import { openTsHost } from "../lib/gate/ts-project.ts";
 import { checkUpstreamExports } from "../lib/gate/upstream.ts";
 
@@ -52,12 +53,65 @@ const UNMANIFESTED = write(
 	[`import { z } from "@oh-my-pi/omptype/zod";`, `import "@oh-my-pi/pi-wire";`, ``].join("\n"),
 );
 
+const EVERY_SOURCE: GatedShape = { kind: "shared-source" };
+
 const host = openTsHost(root);
 const declared = manifestFor({ devDependencies: { "@oh-my-pi/omptype": "latest" } });
 const zodTarget = Bun.resolveSync("@oh-my-pi/omptype/zod", path.join(root, "package.json"));
 
+const split = path.join(scratch, "split");
+mkdirSync(split, { recursive: true });
+symlinkSync(path.join(import.meta.dir, "..", "node_modules"), path.join(split, "node_modules"));
+writeFileSync(
+	path.join(split, "package.json"),
+	JSON.stringify({
+		name: "gate-split-fixture",
+		omp: { extensions: ["./src/extension/index.ts"] },
+		dependencies: { "@oh-my-pi/pi-coding-agent": "latest" },
+	}),
+);
+const SPLIT_ENTRY = write(
+	"src/extension/index.ts",
+	`import { loadedTheme } from "./loaded.ts";\nexport default function plugin(): void {\n\tvoid loadedTheme;\n}\n`,
+	split,
+);
+const SPLIT_TYPED = write(
+	"src/extension/typed.ts",
+	`import type { ServiceStart } from "../service/standalone.ts";\nexport default function plugin(start?: ServiceStart): void {\n\tvoid start;\n}\n`,
+	split,
+);
+const SPLIT_DYNAMIC = write(
+	"src/extension/dynamic.ts",
+	`export default async function plugin(name: string): Promise<void> {\n\tawait import(name);\n}\n`,
+	split,
+);
+const SPLIT_LOADED = write(
+	"src/extension/loaded.ts",
+	`import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";\nexport const loadedTheme = initTheme;\n`,
+	split,
+);
+const SPLIT_STANDALONE = write(
+	"src/service/standalone.ts",
+	`import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";\nexport type ServiceStart = typeof initTheme;\nexport const start: ServiceStart = initTheme;\n`,
+	split,
+);
+const SPLIT_UNDECLARED = write(
+	"src/service/undeclared.ts",
+	`import { logger } from "@oh-my-pi/pi-utils";\nexport const log = logger;\n`,
+	split,
+);
+const SPLIT_MISSING = write(
+	"src/service/missing.ts",
+	`import { nothing } from "@oh-my-pi/pi-coding-agent/no-such-module";\nexport const value = nothing;\n`,
+	split,
+);
+const SPLIT_SHAPE: GatedShape = { kind: "plugin-single", entries: ["src/extension/index.ts"] };
+const splitHost = openTsHost(split);
+const splitDeclared = manifestFor({ dependencies: { "@oh-my-pi/pi-coding-agent": "latest" } });
+
 afterAll(async () => {
 	await host.close();
+	await splitHost.close();
 	rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -82,16 +136,18 @@ describe("checkUpstreamExports", () => {
 	test("accepts the bundled root shim, declared wildcard subpaths and type-only imports", async () => {
 		const result = await checkUpstreamExports({
 			root,
+			shape: EVERY_SOURCE,
 			manifest: declared,
 			sources: sources([PASSING]),
 			host,
 		});
-		expect(result).toEqual({ failures: [], nonProduction: [] });
+		expect(result).toEqual({ failures: [], nonProduction: [], ompLoaded: 1 });
 	});
 
 	test("separates bundled subpaths, undeclared packages and absent symbols, reporting non-production sites apart", async () => {
 		const result = await checkUpstreamExports({
 			root,
+			shape: EVERY_SOURCE,
 			manifest: declared,
 			sources: sources([BROKEN], [INTERNAL]),
 			host,
@@ -145,6 +201,7 @@ describe("checkUpstreamExports", () => {
 		write(UNMANIFESTED, `import { z } from "@oh-my-pi/omptype/zod";\nimport "@oh-my-pi/pi-wire";\n`, isolated);
 		const result = await checkUpstreamExports({
 			root: isolated,
+			shape: EVERY_SOURCE,
 			manifest: declared,
 			sources: sources([UNMANIFESTED]),
 			host,
@@ -170,10 +227,17 @@ describe("checkUpstreamExports", () => {
 		const nodeNextHost = openTsHost(nodeNext);
 		try {
 			expect(
-				await checkUpstreamExports({ root: nodeNext, manifest: undefined, sources: sources(["index.ts"]), host: nodeNextHost }),
+				await checkUpstreamExports({
+					root: nodeNext,
+					shape: EVERY_SOURCE,
+					manifest: undefined,
+					sources: sources(["index.ts"]),
+					host: nodeNextHost,
+				}),
 			).toEqual({
 				failures: [],
 				nonProduction: [],
+				ompLoaded: 1,
 			});
 		} finally {
 			await nodeNextHost.close();
@@ -183,6 +247,7 @@ describe("checkUpstreamExports", () => {
 	test("rejects every non-bundled @oh-my-pi package when no manifest declares it", async () => {
 		const result = await checkUpstreamExports({
 			root,
+			shape: EVERY_SOURCE,
 			manifest: undefined,
 			sources: sources([UNMANIFESTED]),
 			host,
@@ -201,6 +266,89 @@ describe("checkUpstreamExports", () => {
 				},
 			],
 			nonProduction: [],
+			ompLoaded: 1,
+		});
+	});
+});
+
+describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () => {
+	test("checks a source only the bin reaches as an ordinary declared package and keeps the module table for the entry's closure", async () => {
+		const result = await checkUpstreamExports({
+			root: split,
+			shape: SPLIT_SHAPE,
+			manifest: splitDeclared,
+			sources: sources([SPLIT_ENTRY, SPLIT_LOADED, SPLIT_STANDALONE]),
+			host: splitHost,
+		});
+		expect(result).toEqual({
+			failures: [
+				{
+					kind: "unbundled-subpath",
+					site: { file: "src/extension/loaded.ts", line: 1, specifier: "@oh-my-pi/pi-coding-agent/ui/theme/service" },
+					package: "@oh-my-pi/pi-coding-agent",
+				},
+			],
+			nonProduction: [],
+			ompLoaded: 2,
+		});
+	});
+
+	test("fails a bin-only import of an undeclared package and of a subpath the installed package lacks", async () => {
+		const result = await checkUpstreamExports({
+			root: split,
+			shape: SPLIT_SHAPE,
+			manifest: splitDeclared,
+			sources: sources([SPLIT_ENTRY, SPLIT_LOADED, SPLIT_MISSING, SPLIT_UNDECLARED]),
+			host: splitHost,
+		});
+		expect(result.failures.filter((failure) => failure.kind !== "unbundled-subpath").map((failure) => failure.kind)).toEqual([
+			"unresolved-target",
+			"undeclared-package",
+		]);
+		expect(result.failures.filter((failure) => failure.kind === "undeclared-package")).toEqual([
+			{
+				kind: "undeclared-package",
+				site: { file: "src/service/undeclared.ts", line: 1, specifier: "@oh-my-pi/pi-utils" },
+				package: "@oh-my-pi/pi-utils",
+			},
+		]);
+		const [unresolved] = result.failures.filter((failure) => failure.kind === "unresolved-target");
+		expect(unresolved?.kind === "unresolved-target" ? unresolved.site : undefined).toEqual({
+			file: "src/service/missing.ts",
+			line: 1,
+			specifier: "@oh-my-pi/pi-coding-agent/no-such-module",
+		});
+	});
+
+	test("keeps a bin source out of the closure when the entry imports it with import type only", async () => {
+		const result = await checkUpstreamExports({
+			root: split,
+			shape: { kind: "plugin-single", entries: ["src/extension/typed.ts"] },
+			manifest: splitDeclared,
+			sources: sources([SPLIT_TYPED, SPLIT_STANDALONE]),
+			host: splitHost,
+		});
+		expect(result).toEqual({ failures: [], nonProduction: [], ompLoaded: 1 });
+	});
+
+	test("treats every production source as omp-loaded when the entry's closure imports a computed specifier", async () => {
+		const result = await checkUpstreamExports({
+			root: split,
+			shape: { kind: "plugin-single", entries: ["src/extension/dynamic.ts"] },
+			manifest: splitDeclared,
+			sources: sources([SPLIT_DYNAMIC, SPLIT_STANDALONE]),
+			host: splitHost,
+		});
+		expect(result).toEqual({
+			failures: [
+				{
+					kind: "unbundled-subpath",
+					site: { file: "src/service/standalone.ts", line: 1, specifier: "@oh-my-pi/pi-coding-agent/ui/theme/service" },
+					package: "@oh-my-pi/pi-coding-agent",
+				},
+			],
+			nonProduction: [],
+			ompLoaded: 2,
 		});
 	});
 });

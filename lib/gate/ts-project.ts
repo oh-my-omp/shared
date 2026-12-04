@@ -36,6 +36,7 @@ export type TsProject = {
 	sourceFile(file: string): Promise<SourceFile | undefined>;
 	exportsOfFile(file: string): Promise<ModuleExports | undefined>;
 	exportsAt(moduleSpecifier: Node): Promise<ModuleExports | undefined>;
+	moduleFileAt(moduleSpecifier: Node): Promise<string | undefined>;
 	defaultExport(file: string): Promise<DefaultExport>;
 	holdsArray(expression: Node): Promise<boolean>;
 	returnsRenderMethod(renderer: Node): Promise<boolean>;
@@ -173,6 +174,14 @@ function projectApi(project: Project): TsProject {
 		async exportsAt(moduleSpecifier) {
 			const module = await project.checker.getSymbolAtLocation(moduleSpecifier);
 			return module === undefined ? undefined : exportsOf(module);
+		},
+		async moduleFileAt(moduleSpecifier) {
+			const module = await project.checker.getSymbolAtLocation(moduleSpecifier);
+			for (const handle of module?.declarations ?? []) {
+				const declaration = await handle.resolve(project);
+				if (declaration?.kind === SyntaxKind.SourceFile) return declaration.getSourceFile().fileName;
+			}
+			return undefined;
 		},
 		async defaultExport(file) {
 			const module = await moduleOf(file);

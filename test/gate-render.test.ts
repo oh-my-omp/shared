@@ -189,6 +189,11 @@ describe("native-render gate", () => {
 	test("leaves test files and non-production files out of both rules", () => {
 		const files = renderFailures(gated().summary.failures).map((failure) => failure.file);
 		expect(files.filter((file) => file.startsWith("test/") || file.startsWith("research/"))).toEqual([]);
-		expect(gated().summary.sources).toEqual({ production: 4, nonProduction: 2, tests: 1 });
+		expect(gated().summary.sources).toEqual({ production: 4, ompLoaded: 2, nonProduction: 2, tests: 1 });
+	});
+
+	test("covers production files outside the omp.extensions entry's import closure", () => {
+		const files = new Set(renderFailures(gated().summary.failures).map((failure) => failure.file));
+		expect([...files].sort()).toEqual(["src/messages.ts", "src/tools.ts", "src/widgets.ts"]);
 	});
 });
