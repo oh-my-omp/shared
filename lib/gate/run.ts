@@ -17,12 +17,20 @@ import {
 	type Summary,
 	stageOf,
 } from "./model.ts";
+import { checkNativeRender } from "./render.ts";
 import { collectSources, deriveShape } from "./scope.ts";
 import type { TsHost } from "./ts-project.ts";
 import { openTsHost } from "./ts-project.ts";
 import { checkUpstreamExports } from "./upstream.ts";
 
-const GATES: readonly GateName[] = ["upstream-exports", "extension-entries", "cross-extension-imports", "test-presence", "chained-casts"];
+const GATES: readonly GateName[] = [
+	"upstream-exports",
+	"extension-entries",
+	"cross-extension-imports",
+	"test-presence",
+	"chained-casts",
+	"native-render",
+];
 
 function entriesOf(shape: GatedShape): readonly string[] {
 	switch (shape.kind) {
@@ -67,6 +75,7 @@ async function astGates(
 	}
 	if (sources.tests.length === 0) failures.push({ kind: "no-tests" });
 	failures.push(...(await checkChainedCasts({ root, production, project })));
+	failures.push(...(await checkNativeRender({ root, production, project })));
 	return { failures, skipped };
 }
 
