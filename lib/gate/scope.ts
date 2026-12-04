@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
-import type { GatedShape, Shape, SourceSet } from "./model.ts";
+import type { GatedShape, OmpEntries, Shape, SourceSet } from "./model.ts";
 
 const EXCLUDED_DIRS: Record<string, true> = { node_modules: true, dist: true };
 const NON_PRODUCTION_DIRS: Record<string, true> = {
@@ -24,6 +24,20 @@ const OMP_SECTION = z.object({ extensions: z.unknown().optional() });
 const EXTENSIONS = z.array(z.unknown());
 
 type PackageJson = z.infer<typeof PACKAGE_JSON>;
+
+const LOADED_ENTRY = z.string().min(1);
+const LOADED_ENTRIES = z.union([LOADED_ENTRY, z.array(LOADED_ENTRY)]);
+const LOADED_KEYS = {
+	extensions: LOADED_ENTRIES.optional(),
+	tools: LOADED_ENTRIES.optional(),
+	hooks: LOADED_ENTRIES.optional(),
+	commands: LOADED_ENTRIES.optional(),
+};
+const LOADED_FEATURE = z.object(LOADED_KEYS);
+const LOADED_SECTION = z.object({ ...LOADED_KEYS, features: z.record(z.string(), LOADED_FEATURE).optional() });
+const LOADED_MANIFEST = z.object({ omp: LOADED_SECTION.optional(), pi: LOADED_SECTION.optional() });
+
+type LoadedKeys = z.infer<typeof LOADED_FEATURE>;
 
 function extensionShape(omp: unknown): Shape | undefined {
 	const section = OMP_SECTION.safeParse(omp);
@@ -90,6 +104,43 @@ export async function deriveShape(root: string): Promise<Shape> {
 		return { kind: "exempt", reason: "package.json is not a JSON object" };
 	}
 	return shapeFromManifest(root, PACKAGE_JSON.parse(raw));
+}
+
+function loadedEntries(section: LoadedKeys): string[] {
+	const entries: string[] = [];
+	for (const value of [section.extensions, section.tools, section.hooks, section.commands]) {
+		if (value === undefined) continue;
+		for (const entry of typeof value === "string" ? [value] : value) {
+			entries.push(path.posix.normalize(entry.replace(/^(?:\.\/)+/, "")));
+		}
+	}
+	return entries;
+}
+
+export async function ompEntries(root: string, shape: GatedShape): Promise<OmpEntries> {
+	switch (shape.kind) {
+		case "config-bundle":
+		case "shared-source":
+			return { kind: "every-source" };
+		case "plugin-single":
+		case "plugin-multi":
+			break;
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+	} catch {
+		return { kind: "every-source" };
+	}
+	const manifest = LOADED_MANIFEST.safeParse(raw);
+	if (!manifest.success) return { kind: "every-source" };
+	const entries: string[] = [];
+	for (const section of [manifest.data.omp, manifest.data.pi]) {
+		if (section === undefined) continue;
+		entries.push(...loadedEntries(section));
+		for (const feature of Object.values(section.features ?? {})) entries.push(...loadedEntries(feature));
+	}
+	return { kind: "manifest-entries", entries: [...new Set(entries)] };
 }
 
 async function walk(dir: string, files: string[]): Promise<void> {

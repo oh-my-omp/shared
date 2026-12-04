@@ -13,6 +13,10 @@ export type SourceSet = {
 	readonly tests: readonly string[];
 };
 
+export type OmpEntries = { readonly kind: "every-source" } | { readonly kind: "manifest-entries"; readonly entries: readonly string[] };
+
+export type OmpLoaded = { readonly kind: "every-source" } | { readonly kind: "entry-closure"; readonly files: ReadonlySet<string> };
+
 export type HostPackage = { readonly name: string; readonly version: string };
 
 export type ImportSite = { readonly file: string; readonly line: number; readonly specifier: string };
@@ -53,7 +57,12 @@ export type Summary = {
 	readonly root: string;
 	readonly shape: Shape;
 	readonly hostPackages: readonly HostPackage[];
-	readonly sources: { readonly production: number; readonly nonProduction: number; readonly tests: number };
+	readonly sources: {
+		readonly production: number;
+		readonly ompLoaded: number;
+		readonly nonProduction: number;
+		readonly tests: number;
+	};
 	readonly skipped: readonly Skip[];
 	readonly failures: readonly Failure[];
 	readonly nonProduction: readonly UpstreamFailure[];
