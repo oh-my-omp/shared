@@ -45,6 +45,18 @@ const FILES: Readonly<Record<string, string>> = {
 		"\t\treturn undefined;",
 		"\t},",
 		"};",
+		"export const getterTool = {",
+		"\tget renderCall() {",
+		"\t\treturn () => rows;",
+		"\t},",
+		"\tget renderResult() {",
+		'\t\treturn () => "node";',
+		"\t},",
+		"};",
+		'export const computedTool = { ["renderResult"]: () => rows };',
+		"export function assign(tool: Record<string, unknown>): void {",
+		'\ttool["renderCall"] = () => rows;',
+		"}",
 	].join("\n"),
 	"src/messages.ts": [
 		'import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";',
@@ -151,6 +163,9 @@ describe("native-render gate", () => {
 				renderer: "renderResult",
 				text: "renderResult(): ExtensionRender | undefined { return undefined; }",
 			},
+			{ kind: "renderer-rows", file: "src/tools.ts", line: 16, renderer: "renderCall", text: "get renderCall() { return () => rows; }" },
+			{ kind: "renderer-rows", file: "src/tools.ts", line: 23, renderer: "renderResult", text: '["renderResult"]: () => rows' },
+			{ kind: "renderer-rows", file: "src/tools.ts", line: 25, renderer: "renderCall", text: 'tool["renderCall"] = () => rows' },
 			{ kind: "renderer-rows", file: "src/widgets.ts", line: 14, renderer: "setWidget", text: 'ctx.ui.setWidget("rows", () => rows)' },
 		]);
 	});
@@ -168,7 +183,7 @@ describe("native-render gate", () => {
 			written.failures
 				.filter((failure) => failure.kind === "widget-string-array" || failure.kind === "renderer-rows")
 				.map((failure) => failure.stage),
-		).toEqual(Array(9).fill("ast-gates"));
+		).toEqual(Array(12).fill("ast-gates"));
 	});
 
 	test("leaves test files and non-production files out of both rules", () => {

@@ -5,6 +5,7 @@ import {
 	isExportDeclaration,
 	isExportSpecifier,
 	isFunctionLikeDeclaration,
+	isGetAccessorDeclaration,
 	isImportClause,
 	isImportEqualsDeclaration,
 	isImportSpecifier,
@@ -99,16 +100,24 @@ async function awaited(checker: Checker, type: Type): Promise<Type> {
 	return settled ?? type;
 }
 
+async function callSignatures(checker: Checker, type: Type): Promise<readonly Signature[]> {
+	const signatures: Signature[] = [];
+	for (const part of await constituents(type)) signatures.push(...(await checker.getSignaturesOfType(part, SignatureKind.Call)));
+	return signatures;
+}
+
 async function signaturesOf(checker: Checker, renderer: Node): Promise<readonly Signature[]> {
+	if (isGetAccessorDeclaration(renderer)) {
+		const getter = await checker.getSignatureFromDeclaration(renderer);
+		const property = getter === undefined ? undefined : await checker.getReturnTypeOfSignature(getter);
+		return property === undefined ? [] : callSignatures(checker, property);
+	}
 	if (isFunctionLikeDeclaration(renderer)) {
 		const signature = await checker.getSignatureFromDeclaration(renderer);
 		return signature === undefined ? [] : [signature];
 	}
 	const type = await checker.getTypeAtLocation(renderer);
-	if (type === undefined) return [];
-	const signatures: Signature[] = [];
-	for (const part of await constituents(type)) signatures.push(...(await checker.getSignaturesOfType(part, SignatureKind.Call)));
-	return signatures;
+	return type === undefined ? [] : callSignatures(checker, type);
 }
 
 async function returnsRenderMethod(checker: Checker, renderer: Node): Promise<boolean> {

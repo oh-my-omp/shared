@@ -3,8 +3,12 @@ import { type Node, type SourceFile, SyntaxKind } from "typescript/unstable/ast"
 import {
 	isBinaryExpression,
 	isCallExpression,
+	isComputedPropertyName,
+	isElementAccessExpression,
+	isGetAccessorDeclaration,
 	isIdentifier,
 	isMethodDeclaration,
+	isNoSubstitutionTemplateLiteral,
 	isPropertyAccessExpression,
 	isPropertyAssignment,
 	isPropertyDeclaration,
@@ -31,8 +35,14 @@ const RENDERER_ARGUMENTS: Readonly<Record<string, number>> = {
 	setWidget: 1,
 };
 
+function literalText(node: Node): string | undefined {
+	return isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node) ? node.text : undefined;
+}
+
 function nameText(name: Node): string | undefined {
-	return isIdentifier(name) || isStringLiteral(name) ? name.text : undefined;
+	if (isIdentifier(name)) return name.text;
+	if (isComputedPropertyName(name)) return literalText(name.expression);
+	return literalText(name);
 }
 
 function calledName(callee: Node): string | undefined {
@@ -65,12 +75,18 @@ function sitesAt(node: Node): Site[] {
 		const site = initializer === undefined ? undefined : propertySite(node.name, node, initializer);
 		return site === undefined ? [] : [site];
 	}
-	if (isMethodDeclaration(node) || isShorthandPropertyAssignment(node)) {
-		const site = propertySite(node.name, node, isMethodDeclaration(node) ? node : node.name);
+	if (isMethodDeclaration(node) || isShorthandPropertyAssignment(node) || isGetAccessorDeclaration(node)) {
+		const site = propertySite(node.name, node, isShorthandPropertyAssignment(node) ? node.name : node);
 		return site === undefined ? [] : [site];
 	}
-	if (isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.EqualsToken && isPropertyAccessExpression(node.left)) {
-		const site = propertySite(node.left.name, node, node.right);
+	if (isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.EqualsToken) {
+		const target = node.left;
+		const name = isPropertyAccessExpression(target)
+			? target.name
+			: isElementAccessExpression(target)
+				? target.argumentExpression
+				: undefined;
+		const site = name === undefined ? undefined : propertySite(name, node, node.right);
 		return site === undefined ? [] : [site];
 	}
 	return callSites(node);
