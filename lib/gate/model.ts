@@ -13,6 +13,10 @@ export type SourceSet = {
 	readonly tests: readonly string[];
 };
 
+export type OmpEntries = { readonly kind: "every-source" } | { readonly kind: "manifest-entries"; readonly entries: readonly string[] };
+
+export type OmpLoaded = { readonly kind: "every-source" } | { readonly kind: "entry-closure"; readonly files: ReadonlySet<string> };
+
 export type HostPackage = { readonly name: string; readonly version: string };
 
 export type ImportSite = { readonly file: string; readonly line: number; readonly specifier: string };
@@ -31,13 +35,21 @@ export type GateFailure =
 	| { readonly kind: "entry-not-factory"; readonly entry: string; readonly reason: string }
 	| { readonly kind: "cross-extension-import"; readonly site: ImportSite; readonly from: string; readonly to: string }
 	| { readonly kind: "no-tests" }
-	| { readonly kind: "unmarked-chained-cast"; readonly file: string; readonly line: number; readonly text: string };
+	| { readonly kind: "unmarked-chained-cast"; readonly file: string; readonly line: number; readonly text: string }
+	| { readonly kind: "widget-string-array"; readonly file: string; readonly line: number; readonly text: string }
+	| { readonly kind: "renderer-rows"; readonly file: string; readonly line: number; readonly renderer: string; readonly text: string };
 
 export type Failure = UpstreamFailure | GateFailure;
 
 export type Stage = "upstream-exports" | "ast-gates";
 
-export type GateName = "upstream-exports" | "extension-entries" | "cross-extension-imports" | "test-presence" | "chained-casts";
+export type GateName =
+	| "upstream-exports"
+	| "extension-entries"
+	| "cross-extension-imports"
+	| "test-presence"
+	| "chained-casts"
+	| "native-render";
 
 export type Skip = { readonly gate: GateName; readonly reason: string };
 
@@ -45,7 +57,12 @@ export type Summary = {
 	readonly root: string;
 	readonly shape: Shape;
 	readonly hostPackages: readonly HostPackage[];
-	readonly sources: { readonly production: number; readonly nonProduction: number; readonly tests: number };
+	readonly sources: {
+		readonly production: number;
+		readonly ompLoaded: number;
+		readonly nonProduction: number;
+		readonly tests: number;
+	};
 	readonly skipped: readonly Skip[];
 	readonly failures: readonly Failure[];
 	readonly nonProduction: readonly UpstreamFailure[];
@@ -66,6 +83,8 @@ export function stageOf(failure: Failure): Stage {
 		case "cross-extension-import":
 		case "no-tests":
 		case "unmarked-chained-cast":
+		case "widget-string-array":
+		case "renderer-rows":
 			return "ast-gates";
 	}
 }
@@ -100,5 +119,9 @@ export function describeFailure(failure: Failure): string {
 			return "no discoverable test file (*.test.ts, *.spec.ts, *_test.ts, *_spec.ts and their .tsx/.js forms)";
 		case "unmarked-chained-cast":
 			return `${failure.file}:${failure.line}: chained cast '${failure.text}' has no '// SAFETY: <reason>' comment on the line above or at the end of its line`;
+		case "widget-string-array":
+			return `${failure.file}:${failure.line}: widget-string-array: '${failure.text}' hands setWidget string lines; pass a node factory, or report through ctx.ui.notify or ctx.ui.setStatus`;
+		case "renderer-rows":
+			return `${failure.file}:${failure.line}: renderer-rows: the ${failure.renderer} renderer '${failure.text}' can return an object with a render method; return nodes (JSXNode | undefined)`;
 	}
 }
