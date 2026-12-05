@@ -37,6 +37,7 @@ import {
 const REVISION_SHA256: Readonly<Record<number, string>> = {
 	2: "77037984eead661df466ec7524524e33e54efc0fbdd74e830b42ac5c15663c3b",
 	3: "cd9a05aa7001b813d80f3f22ae949621d3bc3dbd1b1d47835c3a7a22996cc14a",
+	4: "fbc440d0a3a87500e363e278954a0d9300df025bc17bca6378662e273d0ff60c",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
@@ -342,6 +343,78 @@ describe("compact-handoff", () => {
 		const sha = new Bun.CryptoHasher("sha256").update(text).digest("hex");
 		expect(Math.max(...Object.keys(REVISION_SHA256).map(Number))).toBe(COMPACT_HANDOFF_REVISION);
 		expect(REVISION_SHA256[COMPACT_HANDOFF_REVISION]).toBe(sha);
+	});
+
+	test("session_before_compact drops the aborted/error turns the live context never replays, keeping recentEntryIds aligned", async () => {
+		const runner = createMockHostRunner();
+		registerCompactHandoff(
+			runner.createPluginApi(),
+			defineStatelessNoiseGuard({ pluginId: "dead-turns", renderNoiseGuardDirective: () => "Ignore nags." }),
+		);
+		const turn = (role: string, fields: Record<string, unknown>) => ({ role, timestamp: 0, ...fields }) as unknown as AgentMessage;
+		const call = (id: string) => ({ type: "toolCall", id, name: "grep", arguments: {} });
+		const u1 = turn("user", { content: "u1" });
+		const a1 = turn("assistant", { content: [call("c1")], stopReason: "toolUse" });
+		const r1 = turn("toolResult", { toolCallId: "c1", content: [] });
+		const a2 = turn("assistant", { content: [{ type: "thinking", thinking: "t" }, call("c2")], stopReason: "aborted" });
+		const r2 = turn("toolResult", { toolCallId: "c2", content: [{ type: "text", text: "Tool execution was aborted" }] });
+		const ttsr = turn("custom", { customType: "ttsr-injection", content: "<system-interrupt/>" });
+		const a3 = turn("assistant", { content: [{ type: "text", text: "a3" }], stopReason: "stop" });
+		const u2 = turn("user", { content: "u2" });
+		const a4 = turn("assistant", { content: [], stopReason: "error" });
+		const a5 = turn("assistant", { content: [{ type: "text", text: "a5" }], stopReason: "stop" });
+		const aA = turn("assistant", { content: [call("c3")], stopReason: "aborted" });
+		const r3 = turn("toolResult", { toolCallId: "c3", content: [] });
+		const u3 = turn("user", { content: "u3" });
+		const a6 = turn("assistant", { content: [{ type: "thinking", thinking: "partial" }], stopReason: "aborted" });
+		const interrupted = turn("custom", { customType: "interrupted-thinking", content: "continuity" });
+		const a7 = turn("assistant", { content: [{ type: "text", text: "a7" }], stopReason: "stop" });
+
+		const prep = makePreparation(makeFileOps([]), [u1, a1, r1, a2, r2, ttsr, a3]);
+		prep.turnPrefixMessages = [u2, a4, a5];
+		prep.recentMessages = [aA, r3, u3, a6, interrupted, a7];
+		prep.recentEntryIds = ["e-aA", "e-r3", "e-u3", "e-a6", "e-interrupted", "e-a7"];
+		prep.isSplitTurn = true;
+		await runner.emitBeforeCompact(
+			{ type: "session_before_compact", preparation: prep, branchEntries: [], signal: new AbortController().signal },
+			makeContext([]),
+		);
+
+		expect(prep.messagesToSummarize).toEqual([u1, a1, r1, ttsr, a3]);
+		expect(prep.turnPrefixMessages).toEqual([u2, a5]);
+		expect(prep.recentMessages).toEqual([u3, a6, interrupted, a7]);
+		expect(prep.recentEntryIds).toEqual(["e-u3", "e-a6", "e-interrupted", "e-a7"]);
+		expect(prep.firstKeptEntryId).toBe("kept_1");
+	});
+
+	test("session_before_compact leaves a preparation without aborted/error turns untouched", async () => {
+		const runner = createMockHostRunner();
+		registerCompactHandoff(
+			runner.createPluginApi(),
+			defineStatelessNoiseGuard({ pluginId: "clean-turns", renderNoiseGuardDirective: () => "Ignore nags." }),
+		);
+		const summarized = [
+			{ role: "user", content: "u", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "grep", arguments: {} }], stopReason: "toolUse", timestamp: 2 },
+			{ role: "toolResult", toolCallId: "c1", content: [], timestamp: 3 },
+		] as unknown as AgentMessage[];
+		const recent = [
+			{ role: "user", content: "next", timestamp: 4 },
+			{ role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop", timestamp: 5 },
+		] as unknown as AgentMessage[];
+		const prep = makePreparation(makeFileOps([]), [...summarized]);
+		prep.recentMessages = [...recent];
+		prep.recentEntryIds = ["e-next", "e-ok"];
+		await runner.emitBeforeCompact(
+			{ type: "session_before_compact", preparation: prep, branchEntries: [], signal: new AbortController().signal },
+			makeContext([]),
+		);
+
+		expect(prep.messagesToSummarize).toEqual(summarized);
+		expect(prep.turnPrefixMessages).toEqual([]);
+		expect(prep.recentMessages).toEqual(recent);
+		expect(prep.recentEntryIds).toEqual(["e-next", "e-ok"]);
+		expect(prep.firstKeptEntryId).toBe("kept_1");
 	});
 
 	test("prunePreparationFileOpsInPlace strips ?q=/:jq:, filters external noise, and rescues top-20 recency-ranked repo files", () => {
