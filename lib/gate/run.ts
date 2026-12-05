@@ -17,12 +17,20 @@ import {
 	type Summary,
 	stageOf,
 } from "./model.ts";
-import { collectSources, deriveShape } from "./scope.ts";
+import { checkNativeRender } from "./render.ts";
+import { collectSources, deriveShape, ompEntries } from "./scope.ts";
 import type { TsHost } from "./ts-project.ts";
 import { openTsHost } from "./ts-project.ts";
 import { checkUpstreamExports } from "./upstream.ts";
 
-const GATES: readonly GateName[] = ["upstream-exports", "extension-entries", "cross-extension-imports", "test-presence", "chained-casts"];
+const GATES: readonly GateName[] = [
+	"upstream-exports",
+	"extension-entries",
+	"cross-extension-imports",
+	"test-presence",
+	"chained-casts",
+	"native-render",
+];
 
 function entriesOf(shape: GatedShape): readonly string[] {
 	switch (shape.kind) {
@@ -67,6 +75,7 @@ async function astGates(
 	}
 	if (sources.tests.length === 0) failures.push({ kind: "no-tests" });
 	failures.push(...(await checkChainedCasts({ root, production, project })));
+	failures.push(...(await checkNativeRender({ root, production, project })));
 	return { failures, skipped };
 }
 
@@ -77,22 +86,27 @@ export async function runGate(root: string, manifest: Manifest | undefined): Pro
 			root,
 			shape,
 			hostPackages,
-			sources: { production: 0, nonProduction: 0, tests: 0 },
+			sources: { production: 0, ompLoaded: 0, nonProduction: 0, tests: 0 },
 			skipped: GATES.map((gate) => ({ gate, reason: shape.reason })),
 			failures: [],
 			nonProduction: [],
 		};
 	}
-	const sources = await collectSources(root, shape);
+	const [sources, entries] = await Promise.all([collectSources(root, shape), ompEntries(root, shape)]);
 	const host = openTsHost(root);
 	try {
-		const upstream = await checkUpstreamExports({ root, manifest, sources, host });
+		const upstream = await checkUpstreamExports({ root, entries, manifest, sources, host });
 		const gates = await astGates(root, shape, sources, host);
 		return {
 			root,
 			shape,
 			hostPackages,
-			sources: { production: sources.production.length, nonProduction: sources.nonProduction.length, tests: sources.tests.length },
+			sources: {
+				production: sources.production.length,
+				ompLoaded: upstream.ompLoaded,
+				nonProduction: sources.nonProduction.length,
+				tests: sources.tests.length,
+			},
 			skipped: gates.skipped,
 			failures: [...upstream.failures, ...gates.failures],
 			nonProduction: upstream.nonProduction,
@@ -124,7 +138,7 @@ export function renderSummary(summary: Summary): string[] {
 	const hosts = summary.hostPackages.map((p) => `${p.name}@${p.version}`).join(", ");
 	lines.push(`  @oh-my-pi packages: ${hosts === "" ? "none installed" : hosts}`);
 	lines.push(
-		`  sources: ${summary.sources.production} production, ${summary.sources.nonProduction} non-production, ${summary.sources.tests} test files`,
+		`  sources: ${summary.sources.production} production (${summary.sources.ompLoaded} omp-loaded), ${summary.sources.nonProduction} non-production, ${summary.sources.tests} test files`,
 	);
 	for (const skip of summary.skipped) lines.push(`  skipped ${skip.gate}: ${skip.reason}`);
 	for (const failure of summary.nonProduction) lines.push(`  non-production (not gated): ${describeFailure(failure)}`);

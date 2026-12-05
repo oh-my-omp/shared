@@ -4,13 +4,24 @@ import { type Node, type SourceFile, SyntaxKind } from "typescript/unstable/ast"
 import {
 	isExportDeclaration,
 	isExportSpecifier,
+	isFunctionLikeDeclaration,
+	isGetAccessorDeclaration,
 	isImportClause,
 	isImportEqualsDeclaration,
 	isImportSpecifier,
 	isNamespaceExport,
 	isNamespaceImport,
 } from "typescript/unstable/ast/is";
-import { API, type Checker, type Project, SignatureKind, SymbolFlags, type Symbol as TsSymbol } from "typescript/unstable/async";
+import {
+	API,
+	type Checker,
+	type Project,
+	type Signature,
+	SignatureKind,
+	SymbolFlags,
+	type Symbol as TsSymbol,
+	type Type,
+} from "typescript/unstable/async";
 
 export type ExportKind = "value" | "type";
 
@@ -25,7 +36,10 @@ export type TsProject = {
 	sourceFile(file: string): Promise<SourceFile | undefined>;
 	exportsOfFile(file: string): Promise<ModuleExports | undefined>;
 	exportsAt(moduleSpecifier: Node): Promise<ModuleExports | undefined>;
+	moduleFileAt(moduleSpecifier: Node): Promise<string | undefined>;
 	defaultExport(file: string): Promise<DefaultExport>;
+	holdsArray(expression: Node): Promise<boolean>;
+	returnsRenderMethod(renderer: Node): Promise<boolean>;
 };
 
 export type Resolution = "repository" | "host";
@@ -77,6 +91,58 @@ async function exportKind(project: Project, checker: Checker, symbol: TsSymbol):
 	return undefined;
 }
 
+async function constituents(type: Type): Promise<readonly Type[]> {
+	return type.isUnionType() ? ((await type.getTypes()) ?? []) : [type];
+}
+
+async function awaited(checker: Checker, type: Type): Promise<Type> {
+	if (!type.isTypeReference() || (await type.getSymbol())?.name !== "Promise") return type;
+	const [settled] = await checker.getTypeArguments(type);
+	return settled ?? type;
+}
+
+async function callSignatures(checker: Checker, type: Type): Promise<readonly Signature[]> {
+	const signatures: Signature[] = [];
+	for (const part of await constituents(type)) signatures.push(...(await checker.getSignaturesOfType(part, SignatureKind.Call)));
+	return signatures;
+}
+
+async function signaturesOf(checker: Checker, renderer: Node): Promise<readonly Signature[]> {
+	if (isGetAccessorDeclaration(renderer)) {
+		const getter = await checker.getSignatureFromDeclaration(renderer);
+		const property = getter === undefined ? undefined : await checker.getReturnTypeOfSignature(getter);
+		return property === undefined ? [] : callSignatures(checker, property);
+	}
+	if (isFunctionLikeDeclaration(renderer)) {
+		const signature = await checker.getSignatureFromDeclaration(renderer);
+		return signature === undefined ? [] : [signature];
+	}
+	const type = await checker.getTypeAtLocation(renderer);
+	return type === undefined ? [] : callSignatures(checker, type);
+}
+
+async function returnsRenderMethod(checker: Checker, renderer: Node): Promise<boolean> {
+	for (const signature of await signaturesOf(checker, renderer)) {
+		const returned = await checker.getReturnTypeOfSignature(signature);
+		if (returned === undefined) continue;
+		for (const member of await constituents(returned)) {
+			for (const part of await constituents(await awaited(checker, member))) {
+				if ((await checker.getPropertyOfType(part, "render")) !== undefined) return true;
+			}
+		}
+	}
+	return false;
+}
+
+async function holdsArray(checker: Checker, expression: Node): Promise<boolean> {
+	const type = await checker.getTypeAtLocation(expression);
+	if (type === undefined) return false;
+	for (const part of await constituents(type)) {
+		if ((await checker.isArrayType(part)) || (await checker.isTupleType(part))) return true;
+	}
+	return false;
+}
+
 async function exportsOfModule(project: Project, module: TsSymbol): Promise<ModuleExports> {
 	const result = new Map<string, ExportKind>();
 	for (const symbol of await project.checker.getExportsOfModule(module)) {
@@ -109,6 +175,14 @@ function projectApi(project: Project): TsProject {
 			const module = await project.checker.getSymbolAtLocation(moduleSpecifier);
 			return module === undefined ? undefined : exportsOf(module);
 		},
+		async moduleFileAt(moduleSpecifier) {
+			const module = await project.checker.getSymbolAtLocation(moduleSpecifier);
+			for (const handle of module?.declarations ?? []) {
+				const declaration = await handle.resolve(project);
+				if (declaration?.kind === SyntaxKind.SourceFile) return declaration.getSourceFile().fileName;
+			}
+			return undefined;
+		},
 		async defaultExport(file) {
 			const module = await moduleOf(file);
 			if (module === undefined) return { kind: "absent" };
@@ -121,6 +195,8 @@ function projectApi(project: Project): TsProject {
 			if (calls.length > 0) return { kind: "callable" };
 			return { kind: "not-callable", reason: `its type is ${await project.checker.typeToString(type)}` };
 		},
+		holdsArray: (expression) => holdsArray(project.checker, expression),
+		returnsRenderMethod: (renderer) => returnsRenderMethod(project.checker, renderer),
 	};
 }
 
