@@ -140,6 +140,17 @@ for (const [flavor, parameters] of [
 			expect(calls).toHaveLength(0);
 		});
 
+		test("all-blank string arrays are omitted, while mixed or null elements still refuse", async () => {
+			const { definition, calls } = makeTool(parameters);
+			await executeWith(definition, { op: "run", items: [""] });
+			expect(calls[0]?.params).toEqual({ op: "run" });
+			await executeWith(definition, { op: "run", items: [" ", "\t"] });
+			expect(calls[1]?.params).toEqual({ op: "run" });
+			const nullOnly = await refusalOf(definition, { op: "run", items: [null] });
+			expect(nullOnly).toContain("items[0]");
+			expect(calls).toHaveLength(2);
+		});
+
 		test("an empty array element refuses with field path and index, execute never runs", async () => {
 			const { definition, calls } = makeTool(parameters);
 			const message = await refusalOf(definition, { op: "run", items: ["a", " ", "c"] });
