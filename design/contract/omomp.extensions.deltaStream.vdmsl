@@ -1,0 +1,66 @@
+-- 差分流这个盒子：一个来源想要的提醒状态在提示开头或工具结果之后怎样投递，同一批工具结果里怎样去重。
+-- 只写每个端口在数据上的前后条件；投递出的块何时进入分支投影由 design/behavior 持有。
+-- 精度停在“投递之后来源的有效正文与想要的正文一致”：正文、标签格式与取代行保持不透明；
+-- 从未出现与已撤回在任何端口上都得到同样的结果，所以都记为没有有效正文（nil）。
+module omomp_extensions_deltaStream
+exports
+  types
+    Source; Body; struct Emit
+  operations
+    atPrompt : [Body] * [Body] ==> Emit;
+    afterTools : Source * [Body] * [Body] ==> Emit;
+    turnStarted : () ==> ()
+definitions
+types
+  -- 一个提醒来源，形如 <插件名>/<id>。
+  Source = token;
+  -- 一块提醒的正文。
+  Body = token;
+  -- 一次投递：不投递、投递撤回块，或投递一块正文。
+  Emit = <Silent> | <Retract> | Body;
+
+-- 本批工具结果里已经投递、尚未写进分支投影的块：投递了正文的来源，以及投递了撤回块的来源。
+state Batches of
+  shown   : map Source to Body
+  cleared : set of Source
+inv mk_Batches(sh, cl) ==
+  dom sh inter cl = {}
+init s == s = mk_Batches({|->}, {})
+end
+
+functions
+  seenAfter : [Body] * Emit -> [Body]
+  seenAfter(seen, e) ==
+    cases e:
+      <Silent> -> seen,
+      <Retract> -> nil,
+      others -> narrow_(e, Body)
+    end;
+
+  -- REQ-2
+  nextEmit : [Body] * [Body] -> Emit
+  nextEmit(seen, wanted) ==
+    if seen = wanted then <Silent>
+    elseif wanted = nil then <Retract>
+    else narrow_(wanted, Body)
+  post seenAfter(seen, RESULT) = wanted;
+
+operations
+  -- REQ-2
+  atPrompt(seen : [Body], wanted : [Body]) r : Emit
+  post r = nextEmit(seen, wanted);
+
+  -- REQ-2
+  afterTools(src : Source, seen : [Body], wanted : [Body]) r : Emit
+  ext wr shown, cleared
+  post let base = if src in set dom shown~ then shown~(src) elseif src in set cleared~ then nil else seen in
+       r = nextEmit(base, wanted) and
+       ((r = <Silent> and shown = shown~ and cleared = cleared~) or
+        (r = <Retract> and shown = {src} <-: shown~ and cleared = cleared~ union {src}) or
+        (r <> <Silent> and r <> <Retract> and shown = shown~ ++ {src |-> narrow_(r, Body)} and cleared = cleared~ \ {src}));
+
+  turnStarted()
+  ext wr shown, cleared
+  post shown = {|->} and cleared = {};
+
+end omomp_extensions_deltaStream

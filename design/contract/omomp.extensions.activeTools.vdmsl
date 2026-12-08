@@ -1,0 +1,29 @@
+-- 启用工具这个盒子：插件写入要启用的工具集合，宿主据此排出请求里的工具序列。
+-- 只写写入端口在数据上的前后条件；谁在什么时候写入由 design/behavior 持有。
+-- 精度停在“同一集合总是同一序列”：内置工具与插件工具的具体排序规则不展开。
+module omomp_extensions_activeTools
+exports
+  types
+    ToolName
+  operations
+    setActive : set of ToolName ==> ()
+definitions
+types
+  ToolName = token;
+
+-- 当前启用的工具集合与宿主据此排出的工具序列。
+state Layout of
+  active : set of ToolName
+  order  : seq of ToolName
+inv mk_Layout(a, o) ==
+  elems o = a and len o = card a
+init s == s = mk_Layout({}, [])
+end
+
+operations
+  -- REQ-1
+  setActive(names : set of ToolName)
+  ext wr active, order
+  post active = names and (active~ = names => order = order~);
+
+end omomp_extensions_activeTools
