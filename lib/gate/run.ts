@@ -2,10 +2,13 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import type { Manifest } from "../deps.ts";
 import { installedHostPackages } from "../host-packages.ts";
+import { checkCachePrefix } from "./cache-prefix.ts";
 import { checkChainedCasts } from "./casts.ts";
 import { checkCrossExtensionImports } from "./cross-extension.ts";
 import { checkEntries } from "./entries.ts";
+import { checkExemptCoverage, SHARED_ROOT } from "./exempt-coverage.ts";
 import {
+	type CachePrefixExemption,
 	describeFailure,
 	type Failure,
 	type GatedShape,
@@ -30,6 +33,11 @@ const GATES: readonly GateName[] = [
 	"test-presence",
 	"chained-casts",
 	"native-render",
+	"canonical-active-tools",
+	"no-dynamic-system-prompt",
+	"context-hook-audit",
+	"delta-channel-discipline",
+	"exempt-e2e-coverage",
 ];
 
 function entriesOf(shape: GatedShape): readonly string[] {
@@ -48,7 +56,7 @@ async function astGates(
 	shape: GatedShape,
 	sources: SourceSet,
 	host: TsHost,
-): Promise<{ failures: GateFailure[]; skipped: Skip[] }> {
+): Promise<{ failures: GateFailure[]; skipped: Skip[]; exemptions: CachePrefixExemption[] }> {
 	const entries = entriesOf(shape);
 	const absolute = (file: string) => path.join(root, file);
 	const production = sources.production.map(absolute);
@@ -76,7 +84,10 @@ async function astGates(
 	if (sources.tests.length === 0) failures.push({ kind: "no-tests" });
 	failures.push(...(await checkChainedCasts({ root, production, project })));
 	failures.push(...(await checkNativeRender({ root, production, project })));
-	return { failures, skipped };
+	const cachePrefix = await checkCachePrefix({ root, production, project });
+	failures.push(...cachePrefix.failures);
+	failures.push(...(await checkExemptCoverage({ root, sharedRoot: SHARED_ROOT, exemptions: cachePrefix.exemptions, host })));
+	return { failures, skipped, exemptions: cachePrefix.exemptions };
 }
 
 export async function runGate(root: string, manifest: Manifest | undefined): Promise<Summary> {
@@ -90,6 +101,7 @@ export async function runGate(root: string, manifest: Manifest | undefined): Pro
 			skipped: GATES.map((gate) => ({ gate, reason: shape.reason })),
 			failures: [],
 			nonProduction: [],
+			exemptions: [],
 		};
 	}
 	const [sources, entries] = await Promise.all([collectSources(root, shape), ompEntries(root, shape)]);
@@ -110,6 +122,7 @@ export async function runGate(root: string, manifest: Manifest | undefined): Pro
 			skipped: gates.skipped,
 			failures: [...upstream.failures, ...gates.failures],
 			nonProduction: upstream.nonProduction,
+			exemptions: gates.exemptions,
 		};
 	} finally {
 		await host.close();
@@ -142,6 +155,9 @@ export function renderSummary(summary: Summary): string[] {
 	);
 	for (const skip of summary.skipped) lines.push(`  skipped ${skip.gate}: ${skip.reason}`);
 	for (const failure of summary.nonProduction) lines.push(`  non-production (not gated): ${describeFailure(failure)}`);
+	for (const exemption of summary.exemptions) {
+		lines.push(`  exempt ${exemption.rule}: ${exemption.file}:${exemption.line}: ${exemption.reason}`);
+	}
 	for (const failure of summary.failures) lines.push(`  ${stageOf(failure)}: ${describeFailure(failure)}`);
 	const count = summary.failures.length;
 	lines.push(

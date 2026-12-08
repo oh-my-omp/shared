@@ -1,0 +1,88 @@
+specification {
+  element actor
+  element system
+  element container
+  element store
+  element component
+
+  tag external
+  tag contract
+}
+
+model {
+  user = actor 'omp user' {
+    description '在 omp 会话里发出提示、中断工具批次、切换分支并触发压缩的使用者'
+  }
+
+  omp = system 'omp host' {
+    #external
+    description '运行代理循环、维护会话分支并把系统提示、工具与历史组装成请求的宿主'
+  }
+
+  provider = system 'LLM provider' {
+    #external
+    description '按请求前缀命中缓存并生成回复，也可能在服务端压缩历史的模型服务'
+  }
+
+  omomp = system 'omomp plugins' {
+    description '在 omp 里提供工具、差分提醒与压缩交接的一组插件'
+
+    extensions = container 'Plugin extensions' {
+      technology 'omp extension modules'
+      description '加载进 omp 进程、在生命周期事件里响应宿主的插件代码'
+
+      features = component 'Plugin features' {
+        description '决定本插件当前可用的工具、要提醒的内容与压缩前要交接的状态'
+      }
+      deltaStream = component 'Delta stream' {
+        #contract
+        description '把一个来源想要的提醒状态投递成用户尾部的隐藏消息'
+      }
+      activeTools = component 'Active tools' {
+        #contract
+        description '把插件要启用的工具集合写成宿主的启用工具序列'
+      }
+      compactRegistry = component 'Compact registry' {
+        #contract
+        description '登记各插件的压缩交接，并在压缩之后把交接内容投回'
+      }
+    }
+  }
+
+  user -> omp '发出提示与会话命令'
+  omp -> provider '发送带缓存前缀的请求'
+  omp -> omomp '在生命周期事件里调用插件'
+  omomp -> omp '写入启用工具并读取会话分支'
+
+  omp -> omomp.extensions '派发生命周期与压缩事件'
+  omomp.extensions -> omp '写入启用工具并读取会话分支'
+
+  omp -> omomp.extensions.features '派发提示、工具结果与会话事件'
+  omp -> omomp.extensions.compactRegistry '派发压缩与提示开始事件'
+  omomp.extensions.features -> omomp.extensions.deltaStream '提交本来源想要的提醒状态'
+  omomp.extensions.features -> omomp.extensions.activeTools '提交要启用的工具集合'
+  omomp.extensions.features -> omomp.extensions.compactRegistry '登记压缩交接'
+  omomp.extensions.compactRegistry -> omomp.extensions.deltaStream '经差分流投回交接内容'
+  omomp.extensions.deltaStream -> omp '读取当前分支的消息投影'
+  omomp.extensions.activeTools -> omp '写入启用工具序列'
+}
+
+views {
+  view index {
+    title 'omomp 系统上下文'
+    description 'omomp 插件嵌在谁的生命周期里，请求最终送往哪里'
+    include *
+  }
+
+  view omompView of omomp {
+    title 'omomp 容器图'
+    description 'omomp 由哪些运行单元组成，它们与宿主怎样互相调用'
+    include *
+  }
+
+  view extensionsView of omomp.extensions {
+    title 'Plugin extensions 组件图'
+    description '插件代码里哪些共享模块守住请求前缀，它们与宿主怎样调用'
+    include *
+  }
+}

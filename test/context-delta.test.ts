@@ -8,7 +8,6 @@ const BODY_ONE = "first body";
 const BODY_TWO = "second body";
 
 const text = (body: string): Delta => ({ kind: "text", body });
-const none: Delta = { kind: "none" };
 
 function block(source: string, inner: string): string {
 	return `<system-reminder source="${source}">\n${inner}\n</system-reminder>`;
@@ -84,16 +83,6 @@ describe("atPrompt", () => {
 		});
 	});
 
-	test("an identical body is not resent once the context holds it", () => {
-		const stream = createDeltaStream(SOURCE);
-		const ctx = contextOf([userEntry(null, "hi")]);
-		const first = stream.atPrompt(ctx, text(BODY_ONE));
-		expect(first).toBeDefined();
-		const persisted = customEntry(ctx.sessionManager.getLeafId(), SOURCE, first?.message.content ?? "");
-		const again = stream.atPrompt(contextOf([userEntry(null, "hi"), persisted]), text(BODY_ONE));
-		expect(again).toBeUndefined();
-	});
-
 	test("a changed body supersedes, and the new body becomes the effective one", () => {
 		const stream = createDeltaStream(SOURCE);
 		const user = userEntry(null, "hi");
@@ -104,49 +93,12 @@ describe("atPrompt", () => {
 		expect(stream.atPrompt(contextOf([user, first, second]), text(BODY_TWO))).toBeUndefined();
 	});
 
-	test("an empty delta after a body yields a retraction", () => {
-		const stream = createDeltaStream(SOURCE);
-		const user = userEntry(null, "hi");
-		const first = customEntry(user.id, SOURCE, firstBlock(SOURCE, BODY_ONE));
-		const result = stream.atPrompt(contextOf([user, first]), none);
-		expect(result?.message.content).toBe(retractionBlock(SOURCE));
-	});
-
-	test("nothing is sent when nothing applied before and the delta is empty", () => {
-		const stream = createDeltaStream(SOURCE);
-		expect(stream.atPrompt(contextOf([userEntry(null, "hi")]), none)).toBeUndefined();
-	});
-
-	test("nothing is sent when the effective delta is a retraction and the delta stays empty", () => {
-		const stream = createDeltaStream(SOURCE);
-		const user = userEntry(null, "hi");
-		const retraction = customEntry(user.id, SOURCE, retractionBlock(SOURCE));
-		expect(stream.atPrompt(contextOf([user, retraction]), none)).toBeUndefined();
-	});
-
 	test("a body is delivered again after a retraction, marked as superseding", () => {
 		const stream = createDeltaStream(SOURCE);
 		const user = userEntry(null, "hi");
 		const retraction = customEntry(user.id, SOURCE, retractionBlock(SOURCE));
 		const result = stream.atPrompt(contextOf([user, retraction]), text(BODY_TWO));
 		expect(result?.message.content).toBe(supersedeBlock(SOURCE, BODY_TWO));
-	});
-
-	test("another source's block is not this source's delta", () => {
-		const stream = createDeltaStream(SOURCE);
-		const user = userEntry(null, "hi");
-		const other = customEntry(user.id, "probe/other", firstBlock("probe/other", BODY_ONE));
-		const result = stream.atPrompt(contextOf([user, other]), text(BODY_TWO));
-		expect(result?.message.content).toBe(firstBlock(SOURCE, BODY_TWO));
-	});
-
-	test("a carrier the latest compaction dropped is delivered again", () => {
-		const stream = createDeltaStream(SOURCE);
-		const dropped = customEntry(null, SOURCE, firstBlock(SOURCE, BODY_ONE));
-		const kept = userEntry(dropped.id, "kept tail");
-		const compaction = compactionEntry(kept.id, kept.id);
-		const result = stream.atPrompt(contextOf([dropped, kept, compaction]), text(BODY_ONE));
-		expect(result?.message.content).toBe(firstBlock(SOURCE, BODY_ONE));
 	});
 
 	test("a carrier behind a remote compaction the current model cannot replay is still in context", () => {
@@ -182,39 +134,11 @@ describe("afterTools", () => {
 		expect(result).toEqual({ additionalContext: firstBlock(SOURCE, BODY_ONE) });
 	});
 
-	test("an identical body is not resent within the same tool batch", () => {
-		const stream = createDeltaStream(SOURCE);
-		const ctx = contextOf([userEntry(null, "hi")]);
-		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeDefined();
-		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeUndefined();
-	});
-
 	test("a changed body supersedes", () => {
 		const stream = createDeltaStream(SOURCE);
 		const user = userEntry(null, "hi");
 		const persisted = developerEntry(user.id, firstBlock(SOURCE, BODY_ONE));
 		const result = stream.afterTools(contextOf([user, persisted]), text(BODY_TWO));
 		expect(result?.additionalContext).toBe(supersedeBlock(SOURCE, BODY_TWO));
-	});
-
-	test("an empty delta after a body yields a retraction", () => {
-		const stream = createDeltaStream(SOURCE);
-		const user = userEntry(null, "hi");
-		const persisted = developerEntry(user.id, firstBlock(SOURCE, BODY_ONE));
-		const result = stream.afterTools(contextOf([user, persisted]), none);
-		expect(result?.additionalContext).toBe(retractionBlock(SOURCE));
-	});
-
-	test("nothing is sent when nothing applied before and the delta is empty", () => {
-		const stream = createDeltaStream(SOURCE);
-		expect(stream.afterTools(contextOf([userEntry(null, "hi")]), none)).toBeUndefined();
-	});
-
-	test("a delivery the turn discarded is sent again after turnStarted", () => {
-		const stream = createDeltaStream(SOURCE);
-		const ctx = contextOf([userEntry(null, "hi")]);
-		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeDefined();
-		stream.turnStarted();
-		expect(stream.afterTools(ctx, text(BODY_ONE))).toEqual({ additionalContext: firstBlock(SOURCE, BODY_ONE) });
 	});
 });

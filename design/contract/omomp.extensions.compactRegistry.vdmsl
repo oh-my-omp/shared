@@ -1,0 +1,52 @@
+-- 压缩交接登记处这个盒子：插件登记各自的交接来源，压缩之后第一次提示开始时把这些来源交给差分流投回。
+-- 只写每个端口在数据上的前后条件；压缩何时发生、提示何时开始由 design/behavior 持有。
+-- 精度停在“每次压缩之后恰好交出一次全部来源”：交接正文与压缩提示词保持不透明。
+module omomp_extensions_compactRegistry
+imports
+  from omomp_extensions_deltaStream
+    types Source
+exports
+  types
+    PluginId; CompactionId
+  operations
+    register : PluginId * omomp_extensions_deltaStream`Source ==> ();
+    sessionCompact : CompactionId ==> ();
+    beforeAgentStart : () ==> set of omomp_extensions_deltaStream`Source
+definitions
+types
+  -- 登记交接的插件。
+  PluginId = token;
+  -- 一次压缩在会话里的条目身份。
+  CompactionId = token;
+
+-- 各插件登记的交接来源；已发生、交接尚未投回的那次压缩；交接已经投回的压缩。
+state Handoffs of
+  sources   : map PluginId to omomp_extensions_deltaStream`Source
+  armed     : set of CompactionId
+  delivered : set of CompactionId
+inv mk_Handoffs(-, a, d) ==
+  card a <= 1 and a inter d = {}
+init s == s = mk_Handoffs({|->}, {}, {})
+end
+
+operations
+  register(p : PluginId, src : omomp_extensions_deltaStream`Source)
+  ext wr sources
+  post sources = sources~ ++ {p |-> src};
+
+  -- REQ-3
+  sessionCompact(c : CompactionId)
+  ext rd delivered
+      wr armed
+  post (c in set delivered => armed = armed~) and
+       (c not in set delivered => armed = {c});
+
+  -- REQ-3
+  beforeAgentStart() r : set of omomp_extensions_deltaStream`Source
+  ext rd sources
+      wr armed, delivered
+  post armed = {} and delivered = delivered~ union armed~ and
+       (armed~ = {} => r = {}) and
+       (armed~ <> {} => r = rng sources);
+
+end omomp_extensions_compactRegistry

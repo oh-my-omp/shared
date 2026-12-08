@@ -1,16 +1,27 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { type Node, type SourceFile, SyntaxKind } from "typescript/unstable/ast";
+import { type Node, NodeFlags, type SourceFile, SyntaxKind } from "typescript/unstable/ast";
 import {
+	isBindingElement,
+	isClassDeclaration,
 	isExportDeclaration,
 	isExportSpecifier,
 	isFunctionLikeDeclaration,
 	isGetAccessorDeclaration,
+	isIdentifier,
 	isImportClause,
 	isImportEqualsDeclaration,
 	isImportSpecifier,
+	isInterfaceDeclaration,
 	isNamespaceExport,
 	isNamespaceImport,
+	isObjectBindingPattern,
+	isParenthesizedExpression,
+	isPropertyAccessExpression,
+	isTypeAliasDeclaration,
+	isTypeLiteralNode,
+	isVariableDeclaration,
+	isVariableDeclarationList,
 } from "typescript/unstable/ast/is";
 import {
 	API,
@@ -32,6 +43,8 @@ export type DefaultExport =
 	| { readonly kind: "not-callable"; readonly reason: string }
 	| { readonly kind: "absent" };
 
+export type ResolvedSymbol = { readonly name: string; readonly file?: string; readonly owner?: string };
+
 export type TsProject = {
 	sourceFile(file: string): Promise<SourceFile | undefined>;
 	exportsOfFile(file: string): Promise<ModuleExports | undefined>;
@@ -40,6 +53,10 @@ export type TsProject = {
 	defaultExport(file: string): Promise<DefaultExport>;
 	holdsArray(expression: Node): Promise<boolean>;
 	returnsRenderMethod(renderer: Node): Promise<boolean>;
+	stringLiteralType(expression: Node): Promise<string | undefined>;
+	returnsProperty(callable: Node, propertyName: string): Promise<boolean>;
+	resolvedSymbolName(expression: Node): Promise<ResolvedSymbol | undefined>;
+	hasPropertyOnType(expression: Node, propertyName: string): Promise<boolean>;
 };
 
 export type Resolution = "repository" | "host";
@@ -121,17 +138,93 @@ async function signaturesOf(checker: Checker, renderer: Node): Promise<readonly 
 	return type === undefined ? [] : callSignatures(checker, type);
 }
 
-async function returnsRenderMethod(checker: Checker, renderer: Node): Promise<boolean> {
-	for (const signature of await signaturesOf(checker, renderer)) {
+async function returnsProperty(checker: Checker, callable: Node, propertyName: string): Promise<boolean> {
+	for (const signature of await signaturesOf(checker, callable)) {
 		const returned = await checker.getReturnTypeOfSignature(signature);
 		if (returned === undefined) continue;
 		for (const member of await constituents(returned)) {
 			for (const part of await constituents(await awaited(checker, member))) {
-				if ((await checker.getPropertyOfType(part, "render")) !== undefined) return true;
+				if ((await checker.getPropertyOfType(part, propertyName)) !== undefined) return true;
 			}
 		}
 	}
 	return false;
+}
+
+async function stringLiteralType(checker: Checker, expression: Node): Promise<string | undefined> {
+	const type = await checker.getTypeAtLocation(expression);
+	return type?.isStringLiteralType() ? type.value : undefined;
+}
+
+async function hasPropertyOnType(checker: Checker, expression: Node, propertyName: string): Promise<boolean> {
+	const type = await checker.getTypeAtLocation(expression);
+	if (type === undefined) return false;
+	for (const part of await constituents(type)) {
+		if ((await checker.getPropertyOfType(part, propertyName)) !== undefined) return true;
+	}
+	return false;
+}
+
+function skipParentheses(node: Node): Node {
+	let current = node;
+	while (isParenthesizedExpression(current)) current = current.expression;
+	return current;
+}
+
+function nameNode(expression: Node): Node | undefined {
+	const target = skipParentheses(expression);
+	if (isPropertyAccessExpression(target)) return target.name;
+	return isIdentifier(target) ? target : undefined;
+}
+
+function ownerOf(declaration: Node): string | undefined {
+	const parent = declaration.parent;
+	if (parent === undefined) return undefined;
+	if (isInterfaceDeclaration(parent) || isClassDeclaration(parent)) return parent.name?.text;
+	if (isTypeLiteralNode(parent) && isTypeAliasDeclaration(parent.parent)) return parent.parent.name.text;
+	return undefined;
+}
+
+function constAlias(declaration: Node): Node | undefined {
+	if (!isVariableDeclaration(declaration) || declaration.initializer === undefined) return undefined;
+	const list = declaration.parent;
+	if (!isVariableDeclarationList(list) || !(list.flags & NodeFlags.Const)) return undefined;
+	return nameNode(declaration.initializer) === undefined ? undefined : declaration.initializer;
+}
+
+async function destructuredProperty(checker: Checker, declaration: Node): Promise<TsSymbol | undefined> {
+	if (!isBindingElement(declaration) || !isObjectBindingPattern(declaration.parent)) return undefined;
+	const key = declaration.propertyName ?? declaration.name;
+	if (key === undefined || !isIdentifier(key)) return undefined;
+	const source = await checker.getTypeAtLocation(declaration.parent);
+	if (source === undefined) return undefined;
+	for (const part of await constituents(source)) {
+		const property = await checker.getPropertyOfType(part, key.text);
+		if (property !== undefined) return property;
+	}
+	return undefined;
+}
+
+async function resolvedSymbolName(project: Project, expression: Node): Promise<ResolvedSymbol | undefined> {
+	const checker = project.checker;
+	let node = nameNode(expression);
+	let symbol = node === undefined ? undefined : await checker.getSymbolAtLocation(node);
+	for (let depth = 0; depth < ALIAS_DEPTH && symbol !== undefined; depth++) {
+		if (symbol.flags & SymbolFlags.Alias) symbol = await checker.getAliasedSymbol(symbol);
+		const handle = symbol.valueDeclaration ?? symbol.declarations[0];
+		const declaration = handle === undefined ? undefined : await handle.resolve(project);
+		if (declaration === undefined) return { name: symbol.name };
+		const property = await destructuredProperty(checker, declaration);
+		if (property !== undefined) {
+			symbol = property;
+			continue;
+		}
+		const alias = constAlias(declaration);
+		node = alias === undefined ? undefined : nameNode(alias);
+		if (node === undefined) return { name: symbol.name, file: declaration.getSourceFile().fileName, owner: ownerOf(declaration) };
+		symbol = await checker.getSymbolAtLocation(node);
+	}
+	return undefined;
 }
 
 async function holdsArray(checker: Checker, expression: Node): Promise<boolean> {
@@ -196,7 +289,11 @@ function projectApi(project: Project): TsProject {
 			return { kind: "not-callable", reason: `its type is ${await project.checker.typeToString(type)}` };
 		},
 		holdsArray: (expression) => holdsArray(project.checker, expression),
-		returnsRenderMethod: (renderer) => returnsRenderMethod(project.checker, renderer),
+		returnsRenderMethod: (renderer) => returnsProperty(project.checker, renderer, "render"),
+		stringLiteralType: (expression) => stringLiteralType(project.checker, expression),
+		returnsProperty: (callable, propertyName) => returnsProperty(project.checker, callable, propertyName),
+		resolvedSymbolName: (expression) => resolvedSymbolName(project, expression),
+		hasPropertyOnType: (expression, propertyName) => hasPropertyOnType(project.checker, expression, propertyName),
 	};
 }
 

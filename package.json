@@ -6,7 +6,9 @@
 	"scripts": {
 		"check": "biome check . && tsc --noEmit",
 		"format": "biome check --write .",
-		"test": "bun test",
+		"test": "bun test --path-ignore-patterns '**/harness-*e2e.test.ts' --path-ignore-patterns '**/harness-ui-pty.test.ts' --path-ignore-patterns '**/harness-trace-replay-omp.test.ts'",
+		"test:e2e": "bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-ui-pty.test.ts test/harness-trace-replay-omp.test.ts",
+		"test:all": "bun test",
 		"verify": "bun verify.ts"
 	},
 	"devDependencies": {

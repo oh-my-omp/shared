@@ -1,0 +1,223 @@
+{
+  "generatedBy": "ssot gen",
+  "elements": [
+    {
+      "fqn": "omomp",
+      "kind": "system",
+      "parent": null,
+      "children": [
+        "omomp.extensions"
+      ],
+      "tags": [],
+      "group": null,
+      "business": false,
+      "contract": null
+    },
+    {
+      "fqn": "omomp.extensions",
+      "kind": "container",
+      "parent": "omomp",
+      "children": [
+        "omomp.extensions.activeTools",
+        "omomp.extensions.compactRegistry",
+        "omomp.extensions.deltaStream",
+        "omomp.extensions.features"
+      ],
+      "tags": [],
+      "group": null,
+      "business": false,
+      "contract": null
+    },
+    {
+      "fqn": "omomp.extensions.activeTools",
+      "kind": "component",
+      "parent": "omomp.extensions",
+      "children": [],
+      "tags": [
+        "contract"
+      ],
+      "group": null,
+      "business": false,
+      "contract": {
+        "module": "omomp_extensions_activeTools"
+      }
+    },
+    {
+      "fqn": "omomp.extensions.compactRegistry",
+      "kind": "component",
+      "parent": "omomp.extensions",
+      "children": [],
+      "tags": [
+        "contract"
+      ],
+      "group": null,
+      "business": false,
+      "contract": {
+        "module": "omomp_extensions_compactRegistry"
+      }
+    },
+    {
+      "fqn": "omomp.extensions.deltaStream",
+      "kind": "component",
+      "parent": "omomp.extensions",
+      "children": [],
+      "tags": [
+        "contract"
+      ],
+      "group": null,
+      "business": false,
+      "contract": {
+        "module": "omomp_extensions_deltaStream"
+      }
+    },
+    {
+      "fqn": "omomp.extensions.features",
+      "kind": "component",
+      "parent": "omomp.extensions",
+      "children": [],
+      "tags": [],
+      "group": null,
+      "business": false,
+      "contract": null
+    },
+    {
+      "fqn": "omp",
+      "kind": "system",
+      "parent": null,
+      "children": [],
+      "tags": [
+        "external"
+      ],
+      "group": null,
+      "business": false,
+      "contract": null
+    },
+    {
+      "fqn": "provider",
+      "kind": "system",
+      "parent": null,
+      "children": [],
+      "tags": [
+        "external"
+      ],
+      "group": null,
+      "business": false,
+      "contract": null
+    },
+    {
+      "fqn": "user",
+      "kind": "actor",
+      "parent": null,
+      "children": [],
+      "tags": [],
+      "group": null,
+      "business": false,
+      "contract": null
+    }
+  ],
+  "relations": [
+    {
+      "source": "omomp",
+      "target": "omp",
+      "title": "写入启用工具并读取会话分支"
+    },
+    {
+      "source": "omomp.extensions",
+      "target": "omp",
+      "title": "写入启用工具并读取会话分支"
+    },
+    {
+      "source": "omomp.extensions.activeTools",
+      "target": "omp",
+      "title": "写入启用工具序列"
+    },
+    {
+      "source": "omomp.extensions.compactRegistry",
+      "target": "omomp.extensions.deltaStream",
+      "title": "经差分流投回交接内容"
+    },
+    {
+      "source": "omomp.extensions.deltaStream",
+      "target": "omp",
+      "title": "读取当前分支的消息投影"
+    },
+    {
+      "source": "omomp.extensions.features",
+      "target": "omomp.extensions.activeTools",
+      "title": "提交要启用的工具集合"
+    },
+    {
+      "source": "omomp.extensions.features",
+      "target": "omomp.extensions.compactRegistry",
+      "title": "登记压缩交接"
+    },
+    {
+      "source": "omomp.extensions.features",
+      "target": "omomp.extensions.deltaStream",
+      "title": "提交本来源想要的提醒状态"
+    },
+    {
+      "source": "omp",
+      "target": "omomp",
+      "title": "在生命周期事件里调用插件"
+    },
+    {
+      "source": "omp",
+      "target": "omomp.extensions",
+      "title": "派发生命周期与压缩事件"
+    },
+    {
+      "source": "omp",
+      "target": "omomp.extensions.compactRegistry",
+      "title": "派发压缩与提示开始事件"
+    },
+    {
+      "source": "omp",
+      "target": "omomp.extensions.features",
+      "title": "派发提示、工具结果与会话事件"
+    },
+    {
+      "source": "omp",
+      "target": "provider",
+      "title": "发送带缓存前缀的请求"
+    },
+    {
+      "source": "user",
+      "target": "omp",
+      "title": "发出提示与会话命令"
+    }
+  ],
+  "views": [
+    {
+      "id": "extensionsView",
+      "of": "omomp.extensions",
+      "nodes": [
+        "omomp.extensions",
+        "omomp.extensions.activeTools",
+        "omomp.extensions.compactRegistry",
+        "omomp.extensions.deltaStream",
+        "omomp.extensions.features",
+        "omp"
+      ]
+    },
+    {
+      "id": "index",
+      "of": null,
+      "nodes": [
+        "omomp",
+        "omp",
+        "provider",
+        "user"
+      ]
+    },
+    {
+      "id": "omompView",
+      "of": "omomp",
+      "nodes": [
+        "omomp",
+        "omomp.extensions",
+        "omp"
+      ]
+    }
+  ]
+}
