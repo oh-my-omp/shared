@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import type { Issue } from "../github.ts";
-import { type CheckRun, type FailedAt, STAGE_COMMANDS, type Versions } from "./check-run.ts";
+import { type CheckRun, STAGE_COMMANDS, type Stage, type StageFailure, type Versions } from "./check-run.ts";
 
-export const SCOPES = ["repo", "shared"] as const;
+export const SCOPES = ["repo", "shared", "trace-e2e"] as const;
 export type Scope = (typeof SCOPES)[number];
 
-export type Failure = Extract<CheckRun, { readonly kind: "failed" }>;
+export type Failure = Exclude<CheckRun, { readonly kind: "passed" }>;
 
 export type Tracked = {
 	readonly number: number;
@@ -39,6 +39,20 @@ const LATEST_FAILED_ROW = /^\| 最近一次失败 \|.*\|$/m;
 const LATEST_RUN_ROW = /^\| 最近一次 run \|.*\|$/m;
 const HEADLINE_PACKAGE = "@oh-my-pi/pi-coding-agent";
 const GMT9_OFFSET_MS = 9 * 60 * 60 * 1000;
+const SETUP_HEAD = "a workflow step outside the check stages failed";
+const SETUP_EXCERPT = "(no stage log: the failing step is not one of the check stages; see the Actions run)";
+
+const SCOPE_TITLE: Readonly<Record<Scope, string>> = {
+	repo: "omomp-check 失败",
+	shared: "omomp-check 失败",
+	"trace-e2e": "omomp trace-e2e 失败",
+};
+
+const SCOPE_SUBJECT: Readonly<Record<Scope, string>> = {
+	repo: "omomp-check",
+	shared: "omomp-check",
+	"trace-e2e": "harness 端到端套件",
+};
 
 export function markerOf(scope: Scope): string {
 	return `<!-- omomp-upstream-check:v1:${scope} -->`;
@@ -65,8 +79,12 @@ function instantOf(text: string | undefined): string | undefined {
 	return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-function stageName(at: FailedAt): string {
-	return at.kind === "stage" ? at.stage : "setup";
+export function failedStageNames(failure: Failure): string {
+	return failure.kind === "setup-failed" ? "setup" : failure.stages.map((stage) => stage.stage).join("+");
+}
+
+export function firstHead(failure: Failure): string {
+	return failure.kind === "setup-failed" ? SETUP_HEAD : failure.stages[0].head;
 }
 
 function versionList(versions: Versions): string {
@@ -74,8 +92,9 @@ function versionList(versions: Versions): string {
 }
 
 export function fingerprintOf(failure: Failure, versions: Versions): string {
+	const stages = failure.kind === "setup-failed" ? ["setup"] : failure.stages.map((stage) => [stage.stage, ...stage.signature].join("\n"));
 	return createHash("sha256")
-		.update(`${stageName(failure.at)}\n${failure.head}\n${versionList(versions)}`)
+		.update(`${stages.join("\n\n")}\n\n${versionList(versions)}`)
 		.digest("hex")
 		.slice(0, 16);
 }
@@ -101,8 +120,14 @@ export function formatTime(date: Date): string {
 	return `${minute(date)} UTC / ${minute(new Date(date.getTime() + GMT9_OFFSET_MS))} GMT+9`;
 }
 
-function stageText(at: FailedAt): string {
-	return at.kind === "stage" ? `\`${at.stage}\`（\`${STAGE_COMMANDS[at.stage]}\`）` : "setup（检查阶段之外的 workflow 步骤）";
+function stageText(stage: Stage): string {
+	return `\`${stage}\`（\`${STAGE_COMMANDS[stage]}\`）`;
+}
+
+function stagesText(failure: Failure): string {
+	return failure.kind === "setup-failed"
+		? "setup（检查阶段之外的 workflow 步骤）"
+		: failure.stages.map((stage) => stageText(stage.stage)).join("、");
 }
 
 function fence(text: string): string {
@@ -142,7 +167,29 @@ function headlineVersion(versions: Versions): string {
 }
 
 export function titleOf(ctx: Context, failure: Failure, versions: Versions): string {
-	return `omomp-check 失败：${ctx.subject} · ${stageName(failure.at)} · ${headlineVersion(versions)}`;
+	return `${SCOPE_TITLE[ctx.scope]}：${ctx.subject} · ${failedStageNames(failure)} · ${headlineVersion(versions)}`;
+}
+
+function stageSection(stage: StageFailure): string[] {
+	const detailed = stage.signature.length !== 1 || stage.signature[0] !== stage.head;
+	return [
+		`## ${stageText(stage.stage)}`,
+		"",
+		"错误头：",
+		"",
+		block(stage.head),
+		"",
+		...(detailed ? [`失败明细（${stage.signature.length} 条）：`, "", block(stage.signature.join("\n")), ""] : []),
+		"输出（截断）：",
+		"",
+		block(stage.excerpt),
+		"",
+	];
+}
+
+function failureSections(failure: Failure): string[] {
+	if (failure.kind === "setup-failed") return ["## setup", "", "错误头：", "", block(SETUP_HEAD), "", block(SETUP_EXCERPT), ""];
+	return failure.stages.flatMap(stageSection);
 }
 
 export function bodyOf(input: {
@@ -158,27 +205,20 @@ export function bodyOf(input: {
 		`<!-- omomp-upstream-check-fingerprint:${fingerprint} -->`,
 		`<!-- omomp-upstream-check-first-failed:${firstFailed} -->`,
 		"",
-		`\`${ctx.subject}\` 的每日 omomp-check 失败。这条 issue 由检查 workflow 维护：同一失败只刷新本文的时间，失败变化时追加评论，检查恢复通过后自动关闭。`,
+		`\`${ctx.subject}\` 的 ${SCOPE_SUBJECT[ctx.scope]} 失败。这条 issue 由 \`report.ts\` 维护：同一失败只刷新本文的时间，失败变化时改写正文并追加评论，恢复通过后自动关闭。`,
 		"",
 		"| 项 | 值 |",
 		"|---|---|",
-		`| 首个失败阶段 | ${stageText(failure.at)} |`,
+		`| 失败阶段 | ${stagesText(failure)} |`,
 		`| 首次失败 | ${formatTime(new Date(firstFailed))} |`,
 		latestFailedRow(ctx),
 		latestRunRow(ctx),
 		`| 失败指纹 | \`${fingerprint}\` |`,
 		"",
-		"## 错误头",
-		"",
-		block(failure.head),
-		"",
+		...failureSections(failure),
 		"## @oh-my-pi 版本",
 		"",
 		versionTable(versions),
-		"",
-		"## 错误输出（截断）",
-		"",
-		block(failure.excerpt),
 		"",
 	].join("\n");
 }
@@ -204,11 +244,11 @@ export function changeComment(input: {
 }): string {
 	const { ctx, failure, versions, previous, fingerprint } = input;
 	return [
-		`失败状态变化（${formatTime(ctx.now)}）：首个失败阶段 ${stageText(failure.at)}，指纹 \`${previous ?? "无"}\` → \`${fingerprint}\`。`,
+		`失败状态变化（${formatTime(ctx.now)}）：失败阶段 ${stagesText(failure)}，指纹 \`${previous ?? "无"}\` → \`${fingerprint}\`。`,
 		"",
 		`run：${runText(ctx)}`,
 		"",
-		block(failure.head),
+		block(failure.kind === "setup-failed" ? SETUP_HEAD : failure.stages.map((stage) => `${stage.stage}: ${stage.head}`).join("\n")),
 		"",
 		versionTable(versions),
 		"",

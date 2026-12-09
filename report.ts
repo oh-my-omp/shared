@@ -16,7 +16,9 @@ import {
 	type Context,
 	changeComment,
 	decide,
+	failedStageNames,
 	findTracked,
+	firstHead,
 	type Observation,
 	observe,
 	recoveryComment,
@@ -28,7 +30,7 @@ import {
 } from "./lib/report/tracking.ts";
 
 const USAGE =
-	"usage: OMOMP_STEPS='<toJSON(steps)>' bun report.ts --root <repository root> --logs <stage log dir> --scope repo|shared --job-status success|failure [--summary <gate summary file>] [--issue-repo <owner>/<repo>]";
+	"usage: OMOMP_STEPS='<toJSON(steps)>' bun report.ts --root <repository root> --logs <stage log dir> --scope repo|shared|trace-e2e --job-status success|failure [--summary <gate summary file>] [--issue-repo <owner>/<repo>]";
 
 type Target = { readonly owner: string; readonly repo: string };
 
@@ -111,14 +113,14 @@ function runUrl(): string | undefined {
 
 function runLine(run: CheckRun): string {
 	if (run.kind === "passed") return "check passed";
-	return `failed at ${run.at.kind === "stage" ? run.at.stage : "setup"}: ${run.head}`;
+	return `failed at ${failedStageNames(run)}: ${firstHead(run)}`;
 }
 
 function stepSummary(ctx: Context, observation: Observation, versions: Versions): string {
 	const status =
 		observation.kind === "passed"
 			? "检查通过。"
-			: `检查失败：首个失败阶段 \`${observation.failure.at.kind === "stage" ? observation.failure.at.stage : "setup"}\`，指纹 \`${observation.fingerprint}\`。\n\n错误头：${observation.failure.head}`;
+			: `检查失败：失败阶段 \`${failedStageNames(observation.failure)}\`，指纹 \`${observation.fingerprint}\`。\n\n首个错误头：${firstHead(observation.failure)}`;
 	return [`## omomp-check（${ctx.subject}）`, "", status, "", versionTable(versions), ""].join("\n");
 }
 
