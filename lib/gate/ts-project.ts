@@ -52,6 +52,8 @@ export type ResolvedSymbol = { readonly name: string; readonly file?: string; re
 
 export type NamespaceOrigin = { readonly specifier: string; readonly file: string };
 
+export type HostOwner = { readonly kind: "module"; readonly file: string } | { readonly kind: "declaration"; readonly name: string };
+
 export type TsProject = {
 	sourceFile(file: string): Promise<SourceFile | undefined>;
 	exportsOfFile(file: string): Promise<ModuleExports | undefined>;
@@ -65,8 +67,8 @@ export type TsProject = {
 	resolvedSymbolName(expression: Node): Promise<ResolvedSymbol | undefined>;
 	hasPropertyOnType(expression: Node, propertyName: string): Promise<boolean>;
 	referencesInFile(declarationName: Node): Promise<readonly Node[]>;
-	hostDeclaredType(expression: Node): Promise<boolean>;
-	hostMemberHidden(target: Node, name: string): Promise<boolean>;
+	hostOwners(expression: Node): Promise<readonly HostOwner[]>;
+	hostOwnersHiding(target: Node, name: string): Promise<readonly HostOwner[]>;
 	constInitializer(identifier: Node): Promise<Node | undefined>;
 	hostModuleType(typeNode: Node): Promise<boolean>;
 	namespaceOrigin(identifier: Node): Promise<NamespaceOrigin | undefined>;
@@ -259,29 +261,37 @@ async function referencesInFile(project: Project, declarationName: Node): Promis
 	return references;
 }
 
-async function hostOwned(type: Type): Promise<boolean> {
+async function hostOwner(type: Type): Promise<HostOwner | undefined> {
 	for (const symbol of [await type.getSymbol(), await type.getAliasSymbol()]) {
-		if (symbol?.declarations.some(inHostPackage) === true) return true;
+		const declaration = symbol?.declarations.find(inHostPackage);
+		if (symbol === undefined || declaration === undefined) continue;
+		return symbol.flags & SymbolFlags.ValueModule && declaration.kind === SyntaxKind.SourceFile
+			? { kind: "module", file: declaration.path }
+			: { kind: "declaration", name: symbol.name };
 	}
-	return false;
+	return undefined;
 }
 
-async function hostDeclaredType(checker: Checker, expression: Node): Promise<boolean> {
+async function hostOwners(checker: Checker, expression: Node): Promise<readonly HostOwner[]> {
 	const type = await checker.getTypeAtLocation(expression);
-	if (type === undefined) return false;
+	if (type === undefined) return [];
+	const owners: HostOwner[] = [];
 	for (const part of await constituents(type)) {
-		if (await hostOwned(part)) return true;
+		const owner = await hostOwner(part);
+		if (owner !== undefined) owners.push(owner);
 	}
-	return false;
+	return owners;
 }
 
-async function hostMemberHidden(checker: Checker, target: Node, name: string): Promise<boolean> {
+async function hostOwnersHiding(checker: Checker, target: Node, name: string): Promise<readonly HostOwner[]> {
 	const type = await checker.getTypeAtLocation(target);
-	if (type === undefined) return false;
+	if (type === undefined) return [];
+	const owners: HostOwner[] = [];
 	for (const part of await constituents(type)) {
-		if ((await hostOwned(part)) && (await checker.getPropertyOfType(part, name)) === undefined) return true;
+		const owner = await hostOwner(part);
+		if (owner !== undefined && (await checker.getPropertyOfType(part, name)) === undefined) owners.push(owner);
 	}
-	return false;
+	return owners;
 }
 
 async function constInitializer(project: Project, identifier: Node): Promise<Node | undefined> {
@@ -408,8 +418,8 @@ function projectApi(project: Project): TsProject {
 		resolvedSymbolName: (expression) => resolvedSymbolName(project, expression),
 		hasPropertyOnType: (expression, propertyName) => hasPropertyOnType(project.checker, expression, propertyName),
 		referencesInFile: (declarationName) => referencesInFile(project, declarationName),
-		hostDeclaredType: (expression) => hostDeclaredType(project.checker, expression),
-		hostMemberHidden: (target, name) => hostMemberHidden(project.checker, target, name),
+		hostOwners: (expression) => hostOwners(project.checker, expression),
+		hostOwnersHiding: (target, name) => hostOwnersHiding(project.checker, target, name),
 		constInitializer: (identifier) => constInitializer(project, identifier),
 		hostModuleType: (typeNode) => hostModuleType(project.checker, typeNode),
 		namespaceOrigin: (identifier) => namespaceOrigin(project, identifier),

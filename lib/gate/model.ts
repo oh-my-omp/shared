@@ -71,6 +71,7 @@ export type GateFailure =
 			readonly file: string;
 			readonly line: number;
 			readonly reach: HostReach;
+			readonly subject: string;
 			readonly text: string;
 	  }
 	| {
@@ -232,9 +233,9 @@ export function describeFailure(failure: Failure): string {
 		case "partial-host-module":
 			return `${failure.file}:${failure.line}: partial-host-module: '${failure.text}' makes every export of a host module optional, so a removed export compiles; guard the load point with Partial<Pick<typeof M, names>> instead`;
 		case "host-internals-outside-boundary":
-			return `${failure.file}:${failure.line}: host-internals-outside-boundary: '${failure.text}' ${REACH_TEXT[failure.reach]}; move it into a host boundary module (a host-*.ts file, or a module a host-*.test.ts probe imports)`;
+			return `${failure.file}:${failure.line}: host-internals-outside-boundary: '${failure.text}' ${REACH_TEXT[failure.reach]}; move it into a host boundary module (${failure.subject}.ts named after what it reaches, a host-*.ts file, or a module a host-*.test.ts probe imports)`;
 		case "host-internals-unprobed":
-			return `${failure.file}:${failure.line}: host-internals-unprobed: '${failure.text}' ${REACH_TEXT[failure.reach]}, and no host-*.test.ts probe imports this boundary module`;
+			return `${failure.file}:${failure.line}: host-internals-unprobed: '${failure.text}' ${REACH_TEXT[failure.reach]} in a host boundary module, and the repository has no host-*.test.ts probe test`;
 		case "tool-entry-bypass":
 			return `${failure.file}:${failure.line}: tool-entry-bypass: '${failure.text}' hands a tool definition to the host through ${failure.construction} without the shared registration entry: ${TOOL_ENTRY_TEXT[failure.reason]} (src/tool-entry.ts)`;
 		case "entry-missing":
