@@ -21,6 +21,13 @@ The model-visible behaviour:
 - **Empty array elements are a refusal (except all-blank string arrays).** An optional string array whose every element trims to nothing (such as `[""]` emitted for a strict-schema `min(1)` array) counts as omitted. Any other empty array element — including a blank string mixed with real elements, a `null` element, or an object element whose fields all drop out — refuses the whole call; the refusal names the field path and the element index. Elements are never silently dropped.
 - **Everything else is the host's validation.** Type errors, values outside an enum, and missing required fields are refused with the host's `Validation failed for tool` text; the host's repairs (stringified arrays, double-encoded keys, flattened array paths, enum whitespace, a single value wrapped in an array) apply before the tool runs. Keys the parameters do not declare never reach `execute`.
 
+## Host test helpers
+
+Two files for a consumer's tests, copied like any other shared file:
+
+- **`host-probe.ts`:** `probeMembers(target, { name: kind })` reads each named member of a host object or module with `Reflect.get`, prototype chain included, and returns the members that are not of the expected kind (`function`, `object`, `string`, `number`, `boolean`, or `present` for anything but `undefined`); `describeProbeGaps(owner, gaps)` renders them. A host probe test (`host-*.test.ts`, see [Gate](#gate)) uses it to fail as soon as the host drops or renames what a boundary module reaches for.
+- **`host-stub.ts`:** `stubExtensionApi(members)` and `stubExtensionContext(members)` build a full `ExtensionAPI` or `ExtensionContext` of `@oh-my-pi/pi-coding-agent` from just the members a test gives, with no cast: each given member must match the host's own signature, so a host signature change fails the consumer's type check. Reading a required member the test did not give throws `UnstubbedHostMember` naming it; optional members not given read as `undefined`. The stubs list every host member, so a host release that adds or removes one fails the type check here until the stub follows it.
+
 ## Gate
 
 `bun deps.ts gate [root] [--summary <file>]` checks a repository against the omp host it installed: run it after `bun install` and the host upgrade, from a checkout of this repository whose own dependencies are installed (it uses this repository's `typescript`).
