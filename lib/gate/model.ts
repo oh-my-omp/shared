@@ -28,7 +28,20 @@ export type UpstreamFailure =
 	| { readonly kind: "module-table-unavailable"; readonly reason: string }
 	| { readonly kind: "missing-export"; readonly site: ImportSite; readonly symbol: string; readonly target: string }
 	| { readonly kind: "type-only-export"; readonly site: ImportSite; readonly symbol: string; readonly target: string }
-	| { readonly kind: "missing-type-export"; readonly site: ImportSite; readonly symbol: string; readonly target: string };
+	| { readonly kind: "missing-type-export"; readonly site: ImportSite; readonly symbol: string; readonly target: string }
+	| { readonly kind: "partial-host-module"; readonly file: string; readonly line: number; readonly text: string };
+
+export type HostReach = "import-meta-resolve" | "reflect-get" | "define-property";
+
+export type ToolEntryConstruction = "registerTool" | "customTools";
+
+export type ToolEntryReason =
+	| "argument-not-wrapped"
+	| "method-taken"
+	| "not-array-literal"
+	| "element-not-wrapped"
+	| "shorthand"
+	| "mutated";
 
 export type GateFailure =
 	| { readonly kind: "entry-missing"; readonly entry: string }
@@ -53,6 +66,28 @@ export type GateFailure =
 			readonly first: { readonly file: string; readonly line: number };
 	  }
 	| { readonly kind: "missing-delta-turn-started"; readonly file: string; readonly line: number; readonly text: string }
+	| {
+			readonly kind: "host-internals-outside-boundary";
+			readonly file: string;
+			readonly line: number;
+			readonly reach: HostReach;
+			readonly text: string;
+	  }
+	| {
+			readonly kind: "host-internals-unprobed";
+			readonly file: string;
+			readonly line: number;
+			readonly reach: HostReach;
+			readonly text: string;
+	  }
+	| {
+			readonly kind: "tool-entry-bypass";
+			readonly file: string;
+			readonly line: number;
+			readonly construction: ToolEntryConstruction;
+			readonly reason: ToolEntryReason;
+			readonly text: string;
+	  }
 	| { readonly kind: "unverified-exempt"; readonly exemption: CachePrefixExemption; readonly gap: CoverageGap }
 	| { readonly kind: "orphan-exempt-coverage"; readonly cover: ExemptCoverage }
 	| { readonly kind: "invalid-exempt-coverage"; readonly reason: string };
@@ -82,10 +117,13 @@ export type CachePrefixExemption = {
 
 export type Failure = UpstreamFailure | GateFailure;
 
-export type Stage = "upstream-exports" | "ast-gates";
+export type Stage = "upstream-exports" | "cross-plugin-exports" | "ast-gates";
 
 export type GateName =
 	| "upstream-exports"
+	| "cross-plugin-exports"
+	| "host-internals"
+	| "tool-entry"
 	| "extension-entries"
 	| "cross-extension-imports"
 	| "test-presence"
@@ -120,10 +158,12 @@ export function stageOf(failure: Failure): Stage {
 		case "unbundled-subpath":
 		case "undeclared-package":
 		case "unresolved-target":
-		case "module-table-unavailable":
 		case "missing-export":
 		case "type-only-export":
 		case "missing-type-export":
+			return failure.site.specifier.startsWith(HOST_SCOPE) ? "upstream-exports" : "cross-plugin-exports";
+		case "module-table-unavailable":
+		case "partial-host-module":
 			return "upstream-exports";
 		case "entry-missing":
 		case "entry-not-factory":
@@ -141,12 +181,33 @@ export function stageOf(failure: Failure): Stage {
 		case "dynamic-delta-source":
 		case "duplicate-delta-source":
 		case "missing-delta-turn-started":
+		case "host-internals-outside-boundary":
+		case "host-internals-unprobed":
+		case "tool-entry-bypass":
 		case "unverified-exempt":
 		case "orphan-exempt-coverage":
 		case "invalid-exempt-coverage":
 			return "ast-gates";
 	}
 }
+
+const HOST_SCOPE = "@oh-my-pi/";
+
+const REACH_TEXT: Readonly<Record<HostReach, string>> = {
+	"import-meta-resolve": "resolves a host file path with import.meta.resolve, outside the bundled module table",
+	"reflect-get": "reads through Reflect.get a member the host type does not declare",
+	"define-property": "patches a host class prototype with Object.defineProperty",
+};
+
+const TOOL_ENTRY_TEXT: Readonly<Record<ToolEntryReason, string>> = {
+	"argument-not-wrapped": "the registerTool argument is not a direct omompTool(...) call",
+	"method-taken":
+		"the host registerTool method is taken as a value, so the definition it receives cannot be checked; call pi.registerTool(omompTool(...)) directly",
+	"not-array-literal": "the customTools value is not an array literal",
+	"element-not-wrapped": "a customTools element is not a direct omompTool(...) call",
+	shorthand: "customTools shorthand hides the value from the check; write customTools: [omompTool(...), ...]",
+	mutated: "customTools is grown after construction with an element that is not a direct omompTool(...) call",
+};
 
 function at(site: ImportSite): string {
 	return `${site.file}:${site.line} '${site.specifier}'`;
@@ -168,6 +229,14 @@ export function describeFailure(failure: Failure): string {
 			return `${at(failure.site)}: '${failure.symbol}' is only a type in ${failure.target}; import it with 'import type'`;
 		case "missing-type-export":
 			return `${at(failure.site)}: type '${failure.symbol}' is not exported by ${failure.target}`;
+		case "partial-host-module":
+			return `${failure.file}:${failure.line}: partial-host-module: '${failure.text}' makes every export of a host module optional, so a removed export compiles; guard the load point with Partial<Pick<typeof M, names>> instead`;
+		case "host-internals-outside-boundary":
+			return `${failure.file}:${failure.line}: host-internals-outside-boundary: '${failure.text}' ${REACH_TEXT[failure.reach]}; move it into a host boundary module (a host-*.ts file, or a module a host-*.test.ts probe imports)`;
+		case "host-internals-unprobed":
+			return `${failure.file}:${failure.line}: host-internals-unprobed: '${failure.text}' ${REACH_TEXT[failure.reach]}, and no host-*.test.ts probe imports this boundary module`;
+		case "tool-entry-bypass":
+			return `${failure.file}:${failure.line}: tool-entry-bypass: '${failure.text}' hands a tool definition to the host through ${failure.construction} without the shared registration entry: ${TOOL_ENTRY_TEXT[failure.reason]} (src/tool-entry.ts)`;
 		case "entry-missing":
 			return `omp.extensions entry ${failure.entry} does not exist`;
 		case "entry-not-factory":
