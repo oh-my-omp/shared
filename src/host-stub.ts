@@ -159,6 +159,9 @@ export function stubExtensionContext<Key extends keyof ExtensionContext>(members
 		get getContextUsage() {
 			return take("getContextUsage");
 		},
+		get getContextBreakdown() {
+			return take("getContextBreakdown");
+		},
 		get getAsyncJobSnapshot() {
 			return take("getAsyncJobSnapshot");
 		},
