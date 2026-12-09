@@ -4,12 +4,12 @@
 	"description": "Single source of code that several oh-my-omp repositories copy",
 	"type": "module",
 	"scripts": {
-		"check": "biome check . && tsc --noEmit",
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"check": "bun run lint && bun run typecheck",
 		"format": "biome check --write .",
 		"test": "bun test --path-ignore-patterns '**/harness-*e2e.test.ts' --path-ignore-patterns '**/harness-ui-pty.test.ts' --path-ignore-patterns '**/harness-trace-replay-omp.test.ts'",
-		"test:e2e": "bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-ui-pty.test.ts test/harness-trace-replay-omp.test.ts",
-		"test:all": "bun test",
-		"verify": "bun verify.ts"
+		"verify": "bun verify.ts ."
 	},
 	"devDependencies": {
 		"@biomejs/biome": "latest",
