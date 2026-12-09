@@ -155,20 +155,50 @@ The last line of the output is the result: `omomp-release: released X.Y.Z`, `omo
 
 ## Checks
 
-Each repository's own `.github/workflows/omomp-check.yml` runs on pushes to `main`, on pull requests and once a day. It checks this repository out from `main` and runs `bun deps.ts check <root>`; repositories on bun then run `bun install --frozen-lockfile`, `bun update` of the packages `bun deps.ts host <root>` lists, `bun run check` and `bun run test`; every repository ends with `bun verify.ts <root>`, which compares each file declared in `omomp-shared.json` with the same file under `src/` byte for byte. A fork that keeps its upstream's package manager and CI (omp-actual-terminal) runs only `deps.ts check` and `verify.ts`.
+### check.ts
 
-This repository's own `omomp-check.yml` runs the same stages on itself, minus `verify.ts`, plus `bun deps.ts gate`. It checks the repository out twice: `repository` is what the stages check, and `omomp-shared`, with its own frozen install, runs the checker and the reporter, so a broken `bun install` or `bun update` of the checked repository does not take the reporter down with it.
+`bun check.ts [--root <dir>] [--logs <dir>] [--skip-install] [--upgrade-host] [--report-issue [--issue-repo <owner>/<repo>]] [--scope repo|shared] [--subject <owner>/<repo>]` runs every stage of a repository's check in order, from a checkout of this repository whose own dependencies are installed. Each stage tees its output to `<logs>/<stage>.log`; `--logs` defaults to a fresh directory under `$RUNNER_TEMP`, else the system temp directory. A later stage runs whatever an earlier one did, as long as what it needs is there:
+
+| Stage | Runs | When |
+|---|---|---|
+| `deps` | `bun deps.ts check <root>` | always |
+| `install` | `bun install --frozen-lockfile` | the repository has a `bun.lock` and no `--skip-install` is given |
+| `update` | `bun update` of every package `bun deps.ts host <root> --all` lists | `--upgrade-host`, dependencies installed |
+| `typecheck` | `bun run typecheck`, else `bun x tsc --noEmit` | dependencies installed |
+| `gate` | `bun deps.ts gate <root> --summary <logs>/gate.json` | dependencies installed, whatever `typecheck` did |
+| `lint` | `bun run lint`, else `bun x biome check .` when `biome.json` exists | dependencies installed |
+| `test` | `bun run test` | dependencies installed, the repository has a `test` script |
+| `verify` | `bun verify.ts <root>` | the repository has an `omomp-shared.json` |
+
+Dependencies count as installed when `install` passed or `--skip-install` was given. A repository without a `bun.lock` — a fork that keeps its upstream's package manager and CI — gets only `deps` and `verify`. Then `report.ts` runs with every stage's outcome (see [Failure reporting](#failure-reporting)): it only prints and writes the step summary, unless `--report-issue` is given, in which case it keeps the tracking issue in `--issue-repo` (default `$GITHUB_REPOSITORY`) under `--scope` (default `repo`). `--subject` names the checked repository in the issue (default `$GITHUB_REPOSITORY`). `check.ts` exits 1 when a stage or the report failed.
+
+### Workflows
+
+No workflow calls another repository's workflow: each is a complete job that checks this repository out and runs its scripts.
+
+- **`omomp-check.yml` (this repository):** runs on pushes to `main`, on pull requests and on `workflow_dispatch`, one run per ref at a time (a newer pull-request run cancels the older one). It checks this repository out twice: `repository` is what `check.ts` checks, and `omomp-shared`, with its own frozen install, runs `check.ts` and `report.ts`, so a broken install or upgrade of the checked copy does not take the checker down with it. It runs `bun omomp-shared/check.ts --root repository --scope shared`; the `workflow_dispatch` inputs `upgrade_host` and `report_issue` add `--upgrade-host` and `--report-issue --issue-repo oh-my-omp/omp-config`, the latter with a token of the `oh-my-omp-shared-sync` app scoped to `omp-config`. This repository opens no issues of its own.
+- **`upstream-watch.yml` (this repository):** runs daily at 18:00 UTC (03:00 GMT+9) and on `workflow_dispatch`. It lists every oh-my-omp repository that is neither archived nor disabled, except `.github` and `omomp-site`, and checks each in its own matrix job (`fail-fast: false`): the job checks the repository out with an app token scoped to it, checks this repository out beside it, installs Rust for `omp-sessions`, and runs `check.ts --upgrade-host --report-issue --subject oh-my-omp/<repository>`. A repository reports into its own issues as scope `repo`; this repository reports into `oh-my-omp/omp-config` as scope `shared`. It is the daily check of every repository against the newest host release.
+- **`omomp-check.yml` (every other repository):** a complete job of the repository's own: on pushes and pull requests it checks the repository and this repository's `main` out and runs `bun omomp-shared/check.ts --root repository`.
 
 ### Failure reporting
 
-`report.ts` turns one check run into one tracking issue. Each stage step has an id (`deps`, `install`, `update`, `check`, `test`, `gate`, `verify`) and tees its output to `<logs>/<id>.log`; a last step with `if: always() && !cancelled()` runs:
+`report.ts` turns one check run into one tracking issue. It reads each stage's outcome from `OMOMP_STEPS`, a JSON object `{"<stage>": {"outcome": "success|failure|skipped|cancelled"}}` (what `check.ts` passes, and what `${{ toJSON(steps) }}` gives for workflow steps whose ids are stage names), and the stage logs `<logs>/<stage>.log`:
 
 ```sh
-OMOMP_STEPS='${{ toJSON(steps) }}' bun omomp-shared/report.ts --root repository --logs "$RUNNER_TEMP/omomp-check" \
-  --summary "$RUNNER_TEMP/omomp-check/gate.json" --scope repo|shared --job-status ${{ job.status }} [--issue-repo <owner>/<repo>]
+OMOMP_STEPS='<outcomes>' bun report.ts --root <repository> --logs <dir> --scope repo|shared|trace-e2e --job-status success|failure \
+  [--summary <dir>/gate.json] [--issue-repo <owner>/<repo>] [--subject <owner>/<repo>]
 ```
 
-- **Run:** the first failing stage in the order above, its error head (the first error line of its log, or the gate summary's first failure, without what varies between runs of the same cause: runner paths, durations, hashes, and in `install` and `update` the package a bun download failed for, as in `error: ConnectionRefused downloading tarball <package>` and `error: GET https://registry.npmjs.org/<package> - 503`) and its log cut to the first 40 and last 80 lines. A failed job with no failing stage is reported as `setup`.
-- **Versions:** the `@oh-my-pi/*` versions come from the gate summary, else from `node_modules` when install and update passed, else from `bun.lock`, else from what `package.json` declares.
-- **Issue:** with `--issue-repo` the reporter keeps one open issue per scope in that repository, found by the body marker `<!-- omomp-upstream-check:v1:<scope> -->`. A failure without that issue creates it; the same failure (same stage, error head and versions) only refreshes the latest-failure time and run link in its body, without a comment; a different failure rewrites it and adds a comment; a passing run comments with the passing run and closes it. Without `--issue-repo` it only prints the summary and writes the step summary. A repository reports into its own issues as scope `repo` with `${{ github.token }}` and `issues: write`; this repository opens no issues of its own and reports into `oh-my-omp/omp-config` as scope `shared` with the `oh-my-omp-shared-sync` app token.
-- **Events:** only `schedule`, and `workflow_dispatch` with `report_issue` set, run the issue-writing step (and here, the app token step); `push` and `pull_request` run the summary-only step.
+- **Run:** every failing stage, in the order `deps`, `install`, `update`, `check`, `typecheck`, `gate`, `lint`, `test`, `verify`, `e2e`. Each has its error head (the first error line of its log, or the gate summary's first failure), its full list of failures (for `typecheck` and `check` every `error TS` line of the log; for `gate` every failure of the gate summary; otherwise the head) and its log cut to the first 40 and last 80 lines. Heads and failures drop what varies between runs of the same cause: runner paths, durations, hashes, and in `install` and `update` the package a bun download failed for, as in `error: ConnectionRefused downloading tarball <package>` and `error: GET https://registry.npmjs.org/<package> - 503`. A failed job with no failing stage is reported as `setup`.
+- **Fingerprint:** the failing stages with their sorted failures and the versions; the log excerpts do not count. A type error and a gate failure in the same run therefore make one fingerprint, and the issue body carries one section per failing stage.
+- **Versions:** the `@oh-my-pi/*` versions come from the gate summary, else from `node_modules` when install passed and update passed or was skipped, else from `bun.lock`, else from what `package.json` declares.
+- **Issue:** with `--issue-repo` the reporter keeps one open issue per scope in that repository, found by the body marker `<!-- omomp-upstream-check:v1:<scope> -->`. A failure without that issue creates it; the same fingerprint only refreshes the latest-failure time and run link in its body, without a comment; a different fingerprint rewrites the body and adds a comment; a passing run comments with the passing run and closes the issue. Without `--issue-repo` it only prints the summary and writes the step summary.
+- **Manual end-to-end runs:** the `trace-e2e` scope tracks the [end-to-end suites](#tests), which no workflow runs. After a run by hand, report it into `oh-my-omp/omp-config` with a `GH_TOKEN` that can write issues there:
+
+```sh
+logs="$(mktemp -d)"
+if bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-ui-pty.test.ts test/harness-trace-replay-omp.test.ts >"$logs/e2e.log" 2>&1
+then outcome=success; else outcome=failure; fi
+OMOMP_STEPS="{\"e2e\":{\"outcome\":\"$outcome\"}}" bun report.ts --root . --logs "$logs" --scope trace-e2e \
+  --job-status "$outcome" --issue-repo oh-my-omp/omp-config --subject oh-my-omp/shared
+```

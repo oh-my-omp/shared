@@ -9,6 +9,7 @@ import {
 	type Command,
 	failed,
 	type Ran,
+	type ReportSettings,
 	type ReportTarget,
 	type RepositoryFacts,
 	reportCommand,
@@ -17,20 +18,18 @@ import {
 } from "./lib/check/pipeline.ts";
 
 const USAGE =
-	"usage: bun check.ts [--root <repository root>] [--logs <log dir>] [--skip-install] [--upgrade-host] [--report-issue [--issue-repo <owner>/<repo>]] [--scope repo|shared]";
+	"usage: bun check.ts [--root <repository root>] [--logs <log dir>] [--skip-install] [--upgrade-host] [--report-issue [--issue-repo <owner>/<repo>]] [--scope repo|shared] [--subject <owner>/<repo>]";
 const CHECK_SCOPES = ["repo", "shared"] as const;
-type CheckScope = (typeof CHECK_SCOPES)[number];
-const VALUE_FLAGS = ["--root", "--logs", "--scope", "--issue-repo"] as const;
+const VALUE_FLAGS = ["--root", "--logs", "--scope", "--issue-repo", "--subject"] as const;
 const SWITCHES = ["--skip-install", "--upgrade-host", "--report-issue"] as const;
 const MANIFEST_SCRIPTS = z.object({ scripts: z.record(z.string(), z.string()).optional() });
 
 type Cli = {
 	readonly root: string;
 	readonly logs: string | undefined;
-	readonly scope: CheckScope;
 	readonly skipInstall: boolean;
 	readonly upgradeHost: boolean;
-	readonly target: ReportTarget;
+	readonly report: ReportSettings;
 };
 
 function usage(reason: string): never {
@@ -74,10 +73,9 @@ function parseCli(argv: readonly string[]): Cli {
 	return {
 		root: path.resolve(values.get("--root") ?? "."),
 		logs: values.get("--logs"),
-		scope,
 		skipInstall: switches.has("--skip-install"),
 		upgradeHost: switches.has("--upgrade-host"),
-		target,
+		report: { scope, target, subject: values.get("--subject") },
 	};
 }
 
@@ -146,7 +144,7 @@ for (const stage of CHECK_STAGES) {
 	const result = results.get(stage);
 	if (result !== undefined) console.log(`omomp-check: ${stage}: ${describe(result)}`);
 }
-const report = reportCommand(options, results, cli.scope, cli.target);
+const report = reportCommand(options, results, cli.report);
 console.log(`omomp-check: report: $ ${report.command.argv.join(" ")}`);
 const reporter = Bun.spawn([...report.command.argv], {
 	cwd: report.command.cwd,

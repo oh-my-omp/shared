@@ -76,11 +76,14 @@ function environment(): Record<string, string> {
 
 describe("check.ts", () => {
 	test("runs the gate after a failed type check and reports both failures together", () => {
-		const run = Bun.spawnSync(["bun", CHECK, "--root", root, "--skip-install", "--logs", logs], {
-			env: environment(),
-			stdout: "pipe",
-			stderr: "pipe",
-		});
+		const run = Bun.spawnSync(
+			["bun", CHECK, "--root", root, "--skip-install", "--logs", logs, "--subject", "oh-my-omp/omp-check-fixture"],
+			{
+				env: environment(),
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
 		const lines = run.stdout.toString().split("\n");
 		expect(run.exitCode).toBe(1);
 		expect(
@@ -97,8 +100,8 @@ describe("check.ts", () => {
 		]);
 		expect(readFileSync(path.join(logs, "typecheck.log"), "utf8")).toContain("error TS2305");
 		expect(existsSync(path.join(logs, "gate.json"))).toBe(true);
-		const reported = lines.find((line) => line.startsWith("omomp-report: repo ("));
-		expect(reported).toStartWith("omomp-report: repo (scope repo): failed at typecheck+gate: ");
+		const reported = lines.find((line) => line.startsWith("omomp-report: oh-my-omp/omp-check-fixture ("));
+		expect(reported).toStartWith("omomp-report: oh-my-omp/omp-check-fixture (scope repo): failed at typecheck+gate: ");
 		expect(lines).toContain("omomp-report: summary only: no --issue-repo, no issue read or written");
 	}, 120_000);
 });

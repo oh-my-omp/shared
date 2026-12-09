@@ -30,7 +30,7 @@ import {
 } from "./lib/report/tracking.ts";
 
 const USAGE =
-	"usage: OMOMP_STEPS='<toJSON(steps)>' bun report.ts --root <repository root> --logs <stage log dir> --scope repo|shared|trace-e2e --job-status success|failure [--summary <gate summary file>] [--issue-repo <owner>/<repo>]";
+	"usage: OMOMP_STEPS='<toJSON(steps)>' bun report.ts --root <repository root> --logs <stage log dir> --scope repo|shared|trace-e2e --job-status success|failure [--summary <gate summary file>] [--issue-repo <owner>/<repo>] [--subject <owner>/<repo>]";
 
 type Target = { readonly owner: string; readonly repo: string };
 
@@ -41,6 +41,7 @@ type Options = {
 	readonly jobStatus: JobStatus;
 	readonly summary: string | undefined;
 	readonly target: Target | undefined;
+	readonly subject: string | undefined;
 };
 
 type Outcome =
@@ -88,7 +89,8 @@ function parseArgs(argv: readonly string[]): Options {
 		const flag = argv[i];
 		const value = argv[i + 1];
 		if (flag === undefined || value === undefined) usage(`missing value for ${flag}`);
-		if (!["--root", "--logs", "--scope", "--job-status", "--summary", "--issue-repo"].includes(flag)) usage(`unknown argument ${flag}`);
+		if (!["--root", "--logs", "--scope", "--job-status", "--summary", "--issue-repo", "--subject"].includes(flag))
+			usage(`unknown argument ${flag}`);
 		values.set(flag, value);
 	}
 	const required = (flag: string): string => values.get(flag) ?? usage(`${flag} is required`);
@@ -103,6 +105,7 @@ function parseArgs(argv: readonly string[]): Options {
 		jobStatus: oneOf(JOB_STATUSES, required("--job-status"), "--job-status"),
 		summary: values.get("--summary"),
 		target: parts === undefined ? undefined : { owner: parts[0] ?? "", repo: parts[1] ?? "" },
+		subject: values.get("--subject"),
 	};
 }
 
@@ -170,7 +173,7 @@ const gateSummary = options.summary === undefined ? undefined : readGateSummary(
 const run = observeRun({ steps: steps.steps, jobStatus: options.jobStatus, logs: options.logs, gateSummary });
 const versions = hostVersions(options.root, steps.steps, gateSummary);
 const ctx: Context = {
-	subject: process.env.GITHUB_REPOSITORY || path.basename(options.root),
+	subject: options.subject ?? (process.env.GITHUB_REPOSITORY || path.basename(options.root)),
 	scope: options.scope,
 	runUrl: runUrl(),
 	now: new Date(),

@@ -67,7 +67,7 @@ describe("runChecks", () => {
 			test: "passed",
 			verify: "passed",
 		});
-		const report = reportCommand(options, results, "repo", { kind: "summary-only" });
+		const report = reportCommand(options, results, { scope: "repo", target: { kind: "summary-only" }, subject: undefined });
 		expect(JSON.parse(report.steps)).toEqual({
 			deps: { outcome: "success" },
 			install: { outcome: "success" },
@@ -141,10 +141,25 @@ describe("runChecks", () => {
 });
 
 describe("reportCommand", () => {
-	test("passes the issue repository only when issues are reported, and a passing job status when nothing failed", async () => {
+	test("passes the issue repository only when issues are reported, the subject when given, and a passing job status when nothing failed", async () => {
 		const results = await runChecks(options, facts, fake().run);
-		const report = reportCommand(options, results, "shared", { kind: "issue", repository: "oh-my-omp/omp-config" });
-		expect(report.command.argv.slice(-5)).toEqual(["shared", "--job-status", "success", "--issue-repo", "oh-my-omp/omp-config"]);
-		expect(reportCommand(options, results, "repo", { kind: "summary-only" }).command.argv).not.toContain("--issue-repo");
+		const report = reportCommand(options, results, {
+			scope: "repo",
+			target: { kind: "issue", repository: "oh-my-omp/omp-x" },
+			subject: "oh-my-omp/omp-x",
+		});
+		expect(report.command.argv.slice(-7)).toEqual([
+			"repo",
+			"--job-status",
+			"success",
+			"--issue-repo",
+			"oh-my-omp/omp-x",
+			"--subject",
+			"oh-my-omp/omp-x",
+		]);
+		const summaryOnly = reportCommand(options, results, { scope: "shared", target: { kind: "summary-only" }, subject: undefined }).command
+			.argv;
+		expect(summaryOnly).not.toContain("--issue-repo");
+		expect(summaryOnly).not.toContain("--subject");
 	});
 });
