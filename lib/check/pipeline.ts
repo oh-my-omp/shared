@@ -45,6 +45,8 @@ export type Results = ReadonlyMap<CheckStage, StageResult>;
 
 export type ReportTarget = { readonly kind: "summary-only" } | { readonly kind: "issue"; readonly repository: string };
 
+export type ReportSettings = { readonly scope: Scope; readonly target: ReportTarget; readonly subject: string | undefined };
+
 const HOST_SCOPE = "@oh-my-pi/";
 
 function skipped(reason: string): StageResult {
@@ -154,9 +156,9 @@ export function stepsJson(results: Results): string {
 export function reportCommand(
 	options: CheckOptions,
 	results: Results,
-	scope: Scope,
-	target: ReportTarget,
+	report: ReportSettings,
 ): { readonly command: Command; readonly steps: string } {
+	const { scope, target, subject } = report;
 	const argv = [
 		options.bun,
 		path.join(options.shared, "report.ts"),
@@ -171,6 +173,7 @@ export function reportCommand(
 		"--job-status",
 		failed(results) ? "failure" : "success",
 		...(target.kind === "issue" ? ["--issue-repo", target.repository] : []),
+		...(subject === undefined ? [] : ["--subject", subject]),
 	];
 	return { command: { argv, cwd: options.root }, steps: stepsJson(results) };
 }
