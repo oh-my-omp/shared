@@ -62,13 +62,16 @@ function remoteCompactionEntry(parentId: string, replayThroughId: string): Compa
 	};
 }
 
-function contextOf(chain: SessionEntry[], model?: { provider: string; api: string }): ExtensionContext {
-	const byId = new Map(chain.map((entry) => [entry.id, entry]));
-	const leaf = chain[chain.length - 1];
+type Reads = { entries: number };
+
+function contextOf(chain: SessionEntry[], model?: { provider: string; api: string }, reads: Reads = { entries: 0 }): ExtensionContext {
 	const sessionManager = {
-		getLeafId: () => (leaf === undefined ? null : leaf.id),
-		getEntry: (id: string) => byId.get(id),
-		getEntries: () => [...chain],
+		getLeafId: () => chain.at(-1)?.id ?? null,
+		getEntry: (id: string) => chain.find((entry) => entry.id === id),
+		getEntries: () => {
+			reads.entries += 1;
+			return [...chain];
+		},
 	};
 	return { sessionManager, model } as unknown as ExtensionContext;
 }
@@ -118,6 +121,22 @@ describe("atPrompt", () => {
 		expect(result?.message.content).toBe(firstBlock(SOURCE, BODY_ONE));
 	});
 
+	test("reads the session on every call instead of the baseline afterTools cached for the turn", () => {
+		const stream = createDeltaStream(SOURCE);
+		const reads = { entries: 0 };
+		const user = userEntry(null, "hi");
+		const persisted = developerEntry(user.id, firstBlock(SOURCE, BODY_ONE));
+		const chain: SessionEntry[] = [user, persisted];
+		const ctx = contextOf(chain, undefined, reads);
+		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeUndefined();
+		chain.push(customEntry(persisted.id, SOURCE, supersedeBlock(SOURCE, BODY_TWO)));
+		expect(stream.atPrompt(ctx, text(BODY_TWO))).toBeUndefined();
+		expect(stream.atPrompt(ctx, text(BODY_ONE))).toEqual({
+			message: { customType: SOURCE, content: supersedeBlock(SOURCE, BODY_ONE), display: false, attribution: "agent" },
+		});
+		expect(reads.entries).toBe(3);
+	});
+
 	test("a carrier inside the compaction's kept tail is still the effective delta", () => {
 		const stream = createDeltaStream(SOURCE);
 		const dropped = userEntry(null, "old");
@@ -140,5 +159,68 @@ describe("afterTools", () => {
 		const persisted = developerEntry(user.id, firstBlock(SOURCE, BODY_ONE));
 		const result = stream.afterTools(contextOf([user, persisted]), text(BODY_TWO));
 		expect(result?.additionalContext).toBe(supersedeBlock(SOURCE, BODY_TWO));
+	});
+
+	test("an unchanged delta reads the session once per turn", () => {
+		const stream = createDeltaStream(SOURCE);
+		const reads = { entries: 0 };
+		const user = userEntry(null, "hi");
+		const ctx = contextOf([user, developerEntry(user.id, firstBlock(SOURCE, BODY_ONE))], undefined, reads);
+		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeUndefined();
+		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeUndefined();
+		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeUndefined();
+		expect(reads.entries).toBe(1);
+	});
+
+	const changes: readonly { name: string; persisted: string | undefined; unchanged: Delta; changed: Delta; rendered: string }[] = [
+		{
+			name: "a new body",
+			persisted: undefined,
+			unchanged: { kind: "none" },
+			changed: text(BODY_ONE),
+			rendered: firstBlock(SOURCE, BODY_ONE),
+		},
+		{
+			name: "a changed body",
+			persisted: firstBlock(SOURCE, BODY_ONE),
+			unchanged: text(BODY_ONE),
+			changed: text(BODY_TWO),
+			rendered: supersedeBlock(SOURCE, BODY_TWO),
+		},
+		{
+			name: "a retraction",
+			persisted: firstBlock(SOURCE, BODY_ONE),
+			unchanged: text(BODY_ONE),
+			changed: { kind: "none" },
+			rendered: retractionBlock(SOURCE),
+		},
+	];
+
+	for (const change of changes) {
+		test(`${change.name} after an unchanged delta renders from the turn's baseline and then repeats nothing`, () => {
+			const stream = createDeltaStream(SOURCE);
+			const reads = { entries: 0 };
+			const user = userEntry(null, "hi");
+			const chain = change.persisted === undefined ? [user] : [user, developerEntry(user.id, change.persisted)];
+			const ctx = contextOf(chain, undefined, reads);
+			expect(stream.afterTools(ctx, change.unchanged)).toBeUndefined();
+			expect(stream.afterTools(ctx, change.changed)).toEqual({ additionalContext: change.rendered });
+			expect(stream.afterTools(ctx, change.changed)).toBeUndefined();
+			expect(reads.entries).toBe(1);
+		});
+	}
+
+	test("a new turn reads the session again and sees the blocks persisted since", () => {
+		const stream = createDeltaStream(SOURCE);
+		const reads = { entries: 0 };
+		const user = userEntry(null, "hi");
+		const persisted = developerEntry(user.id, firstBlock(SOURCE, BODY_ONE));
+		const chain: SessionEntry[] = [user, persisted];
+		const ctx = contextOf(chain, undefined, reads);
+		expect(stream.afterTools(ctx, text(BODY_ONE))).toBeUndefined();
+		chain.push(developerEntry(persisted.id, supersedeBlock(SOURCE, BODY_TWO)));
+		stream.turnStarted();
+		expect(stream.afterTools(ctx, text(BODY_TWO))).toBeUndefined();
+		expect(reads.entries).toBe(2);
 	});
 });
