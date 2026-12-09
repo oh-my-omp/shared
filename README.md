@@ -34,6 +34,17 @@ The model-visible behaviour:
 - **Gates by shape:** a plugin's `omp.extensions` entries exist and default-export a function; in a `plugin-multi` or `config-bundle`, no extension imports another extension's directory (shared code goes through `_shared/` or `omomp-shared/`); every gated repository has at least one test file; a chained cast (`x as unknown as T`) in production code carries `// SAFETY: <reason>` on its line or the line above; production code hands the host nodes, never rows: `widget-string-array` fails a `setWidget` call whose content can be an array of strings, and `renderer-rows` fails a renderer whose return type (a promise's value for an async one) can hold an object with a `render` method — a `renderCall` or `renderResult` property or method, the renderer passed to `registerMessageRenderer` or `registerAssistantThinkingRenderer`, a `ctx.ui.custom` factory and a `setWidget` factory. A renderer declared to return `ExtensionRender` fails as well, since that type admits rows; declare `JSXNode | undefined`.
 - **Output:** the shape, the installed `@oh-my-pi/*` versions, the source counts with how many production files omp loads, skipped gates with their reason and each failure by stage (`upstream-exports`, `cross-plugin-exports`, `ast-gates`); `--summary <file>` also writes them as JSON. The exit code is 1 when anything fails.
 
+## Tests
+
+- **`bun run check`:** `bun run lint` (`biome check .`) and `bun run typecheck` (`tsc --noEmit`); `bun run format` applies Biome's fixes.
+- **`bun run test`:** the fast, deterministic suite: unit tests, the gate fixtures, the harness unit tests and the in-process trace replay. It starts no `omp`.
+- **`bun run verify`:** `bun verify.ts .`.
+- **End-to-end suites:** `test/harness-e2e.test.ts`, `test/harness-exempt-e2e.test.ts`, `test/harness-ui-pty.test.ts` and `test/harness-trace-replay-omp.test.ts` drive a real `omp` and are run by hand only, never by a script or a workflow. They need `omp` on `PATH` and checkouts of `omp-config`, `omp-todo-more`, `omp-subagent-more`, `omp-ask-more` and `omp-actual-terminal` beside this one:
+
+```sh
+bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-ui-pty.test.ts test/harness-trace-replay-omp.test.ts
+```
+
 ## release.ts
 
 `release.ts` is the daily release every omomp member runs. Each member's own `.github/workflows/omomp-release.yml` checks this repository out from `main` beside the member and runs it at the member's root. One run first restores the changelog's published sections against their tags (see [Run results](#run-results)). It then promotes the member's `## [Unreleased]` changelog section to a version and bumps every version file. It commits `chore: release X.Y.Z` on `main`. It moves `main`, the tag `vX.Y.Z` and the `release` branch in one atomic push, then creates the GitHub Release `vX.Y.Z` from that section.
