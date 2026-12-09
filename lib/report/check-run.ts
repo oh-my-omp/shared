@@ -4,7 +4,7 @@ import { z } from "@oh-my-pi/omptype/zod";
 import type { HostPackage } from "../gate/model.ts";
 import { declaredHostPackages, installedHostPackages, lockedHostPackages } from "../host-packages.ts";
 
-export const STAGES = ["deps", "install", "update", "check", "test", "gate", "verify"] as const;
+export const STAGES = ["deps", "install", "update", "check", "typecheck", "gate", "lint", "test", "verify", "e2e"] as const;
 export type Stage = (typeof STAGES)[number];
 
 export const STAGE_COMMANDS: Readonly<Record<Stage, string>> = {
@@ -12,9 +12,12 @@ export const STAGE_COMMANDS: Readonly<Record<Stage, string>> = {
 	install: "bun install --frozen-lockfile",
 	update: "bun update <@oh-my-pi packages>",
 	check: "bun run check",
+	typecheck: "bun run typecheck",
+	gate: "bun deps.ts gate --summary",
+	lint: "bun run lint",
 	test: "bun run test",
-	gate: "bun deps.ts gate",
 	verify: "bun verify.ts",
+	e2e: "bun test <harness end-to-end suites>",
 };
 
 const STEP_OUTCOME = z.enum(["success", "failure", "cancelled", "skipped"]);
@@ -25,11 +28,17 @@ export type Steps = ReadonlyMap<string, StepOutcome>;
 export const JOB_STATUSES = ["success", "failure"] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
-export type FailedAt = { readonly kind: "stage"; readonly stage: Stage } | { readonly kind: "setup" };
+export type StageFailure = {
+	readonly stage: Stage;
+	readonly head: string;
+	readonly signature: readonly string[];
+	readonly excerpt: string;
+};
 
 export type CheckRun =
 	| { readonly kind: "passed" }
-	| { readonly kind: "failed"; readonly at: FailedAt; readonly head: string; readonly excerpt: string };
+	| { readonly kind: "setup-failed" }
+	| { readonly kind: "stages-failed"; readonly stages: readonly [StageFailure, ...StageFailure[]] };
 
 export type VersionSource = "gate-summary" | "node_modules" | "bun.lock" | "package.json";
 
@@ -42,6 +51,7 @@ const GATE_SUMMARY = z.object({
 export type GateSummary = z.infer<typeof GATE_SUMMARY>;
 
 const ERROR_LINE = /\berror\b|\bfail(?:ed|ure|s)?\b|✗|\(fail\)/i;
+const TS_DIAGNOSTIC = /\berror TS\d+:/;
 const BUN_DOWNLOAD_ERRORS: readonly (readonly [RegExp, string])[] = [
 	[/^(error: \w+ downloading (?:tarball|package manifest)) \S+$/, "$1 <package>"],
 	[/^(error: GET https?:\/\/[^/\s]+\/)\S+( - \d{3})$/, "$1<package>$2"],
@@ -51,9 +61,12 @@ const DOWNLOADS_PACKAGES: Readonly<Record<Stage, boolean>> = {
 	install: true,
 	update: true,
 	check: false,
-	test: false,
+	typecheck: false,
 	gate: false,
+	lint: false,
+	test: false,
 	verify: false,
+	e2e: false,
 };
 const HEAD_MAX = 300;
 const EXCERPT_HEAD_LINES = 40;
@@ -87,10 +100,8 @@ export function readGateSummary(file: string): GateSummary | undefined {
 	}
 }
 
-export function failedAt(steps: Steps, jobStatus: JobStatus): FailedAt | undefined {
-	const stage = STAGES.find((id) => steps.get(id) === "failure");
-	if (stage !== undefined) return { kind: "stage", stage };
-	return jobStatus === "failure" ? { kind: "setup" } : undefined;
+export function failedStages(steps: Steps): Stage[] {
+	return STAGES.filter((id) => steps.get(id) === "failure");
 }
 
 function readLog(logs: string, stage: Stage): string | undefined {
@@ -115,14 +126,30 @@ function withoutDownloadedPackage(line: string): string {
 	return BUN_DOWNLOAD_ERRORS.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), line);
 }
 
-export function errorHead(log: string, stage: Stage): string {
-	const lines = Bun.stripANSI(log)
+function logLines(log: string): string[] {
+	return Bun.stripANSI(log)
 		.split("\n")
 		.map((line) => line.trim())
 		.filter((line) => line !== "");
+}
+
+export function errorHead(log: string, stage: Stage): string {
+	const lines = logLines(log);
 	const line = lines.find((candidate) => ERROR_LINE.test(candidate)) ?? lines.at(-1);
 	if (line === undefined) return "(no output)";
 	return normalizeHead(DOWNLOADS_PACKAGES[stage] ? withoutDownloadedPackage(line) : line);
+}
+
+function sortedUnique(lines: readonly string[]): string[] {
+	return [...new Set(lines)].sort();
+}
+
+export function typeDiagnostics(log: string): string[] {
+	return sortedUnique(
+		logLines(log)
+			.filter((line) => TS_DIAGNOSTIC.test(line))
+			.map(normalizeHead),
+	);
 }
 
 export function excerpt(log: string): string {
@@ -148,29 +175,24 @@ export function observeRun(input: {
 	readonly logs: string;
 	readonly gateSummary: GateSummary | undefined;
 }): CheckRun {
-	const at = failedAt(input.steps, input.jobStatus);
-	if (at === undefined) return { kind: "passed" };
-	if (at.kind === "setup") {
-		return {
-			kind: "failed",
-			at,
-			head: "a workflow step outside the check stages failed",
-			excerpt: "(no stage log: the failing step is not one of the check stages; see the Actions run)",
-		};
-	}
-	const log = readLog(input.logs, at.stage);
-	const gateHead = at.stage === "gate" ? input.gateSummary?.failures[0]?.message : undefined;
-	return {
-		kind: "failed",
-		at,
-		head: gateHead !== undefined ? normalizeHead(gateHead) : log === undefined ? "(no log captured)" : errorHead(log, at.stage),
-		excerpt: log === undefined ? "(no log captured)" : excerpt(log),
-	};
+	const [first, ...rest] = failedStages(input.steps).map((stage) => stageFailure(stage, input.logs, input.gateSummary));
+	if (first !== undefined) return { kind: "stages-failed", stages: [first, ...rest] };
+	return input.jobStatus === "failure" ? { kind: "setup-failed" } : { kind: "passed" };
+}
+
+function stageFailure(stage: Stage, logs: string, gateSummary: GateSummary | undefined): StageFailure {
+	const log = readLog(logs, stage);
+	const gateMessages = stage === "gate" ? sortedUnique((gateSummary?.failures ?? []).map((failure) => normalizeHead(failure.message))) : [];
+	const gateHead = stage === "gate" ? gateSummary?.failures[0]?.message : undefined;
+	const head = gateHead !== undefined ? normalizeHead(gateHead) : log === undefined ? "(no log captured)" : errorHead(log, stage);
+	const diagnostics = (stage === "typecheck" || stage === "check") && log !== undefined ? typeDiagnostics(log) : [];
+	const signature = gateMessages.length > 0 ? gateMessages : diagnostics.length > 0 ? diagnostics : [head];
+	return { stage, head, signature, excerpt: log === undefined ? "(no log captured)" : excerpt(log) };
 }
 
 export function hostVersions(root: string, steps: Steps, gateSummary: GateSummary | undefined): Versions {
 	if (gateSummary !== undefined) return { source: "gate-summary", packages: gateSummary.hostPackages };
-	if (steps.get("install") === "success" && steps.get("update") === "success") {
+	if (steps.get("install") === "success" && (steps.get("update") === "success" || steps.get("update") === "skipped")) {
 		return { source: "node_modules", packages: installedHostPackages(root) };
 	}
 	const locked = lockedHostPackages(root);

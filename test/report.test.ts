@@ -2,10 +2,11 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { errorHead, excerpt, hostVersions, observeRun, parseSteps, type Steps } from "../lib/report/check-run.ts";
+import { errorHead, excerpt, hostVersions, observeRun, parseSteps, type StageFailure, type Steps } from "../lib/report/check-run.ts";
 import {
 	bodyOf,
 	type Context,
+	changeComment,
 	decide,
 	type Failure,
 	findTracked,
@@ -16,6 +17,7 @@ import {
 	observe,
 	refreshedBody,
 	type Tracked,
+	titleOf,
 } from "../lib/report/tracking.ts";
 
 const scratch = mkdtempSync(path.join(tmpdir(), "omomp-report-"));
@@ -46,8 +48,16 @@ function steps(outcomes: Record<string, "success" | "failure" | "skipped">): Ste
 const LOCK = `{ "lockfileVersion": 1, "packages": { "@oh-my-pi/pi-utils": ["@oh-my-pi/pi-utils@19.1.0", "", {}, "sha512-x"], }, }`;
 const MANIFEST = JSON.stringify({ devDependencies: { "@oh-my-pi/pi-utils": "latest" } });
 
+function stage(name: StageFailure["stage"], head: string, signature: readonly string[] = [head], log = head): StageFailure {
+	return { stage: name, head, signature, excerpt: log };
+}
+
+function stagesFailed(first: StageFailure, ...rest: StageFailure[]): Failure {
+	return { kind: "stages-failed", stages: [first, ...rest] };
+}
+
 describe("observeRun", () => {
-	test("names the first failing stage in check order, not in step order, with its log head and excerpt", () => {
+	test("carries every failing stage in check order, not in step order, each with its log head and excerpt", () => {
 		const logs = directory({ "test.log": "$ bun test\n(fail) a > b\nerror: expected 1\n", "check.log": "error TS2305: no export\n" });
 		const run = observeRun({
 			steps: steps({ test: "failure", check: "failure", deps: "success" }),
@@ -55,17 +65,55 @@ describe("observeRun", () => {
 			logs,
 			gateSummary: undefined,
 		});
-		expect(run).toEqual({
-			kind: "failed",
-			at: { kind: "stage", stage: "check" },
-			head: "error TS2305: no export",
-			excerpt: "error TS2305: no export",
+		expect(run).toEqual(
+			stagesFailed(
+				stage("check", "error TS2305: no export"),
+				stage("test", "(fail) a > b", ["(fail) a > b"], "$ bun test\n(fail) a > b\nerror: expected 1"),
+			),
+		);
+	});
+
+	test("keeps the type-check diagnostics and the gate failures together when both fail, each sorted and normalized", () => {
+		const typecheckLog = [
+			"$ tsc --noEmit",
+			"src/b.ts(3,1): error TS2305: Module '\"@oh-my-pi/pi-utils\"' has no exported member 'gone'.",
+			"/home/runner/work/omp-x/omp-x/repository/src/a.ts(9,4): error TS2339: Property 'x' does not exist.",
+			"src/b.ts(3,1): error TS2305: Module '\"@oh-my-pi/pi-utils\"' has no exported member 'gone'.",
+			'error: script "typecheck" exited with code 2',
+		].join("\n");
+		const run = observeRun({
+			steps: steps({ install: "success", typecheck: "failure", gate: "failure", lint: "success" }),
+			jobStatus: "failure",
+			logs: directory({ "typecheck.log": typecheckLog, "gate.log": "/r: 2 gate failures\n" }),
+			gateSummary: {
+				hostPackages: [],
+				failures: [{ message: "src/b.ts:3 'gone' is not exported by u" }, { message: "src/a.ts:1 partial-host-module" }],
+			},
 		});
+		expect(run).toEqual(
+			stagesFailed(
+				stage(
+					"typecheck",
+					"src/b.ts(3,1): error TS2305: Module '\"@oh-my-pi/pi-utils\"' has no exported member 'gone'.",
+					[
+						"repository/src/a.ts(9,4): error TS2339: Property 'x' does not exist.",
+						"src/b.ts(3,1): error TS2305: Module '\"@oh-my-pi/pi-utils\"' has no exported member 'gone'.",
+					],
+					typecheckLog,
+				),
+				stage(
+					"gate",
+					"src/b.ts:3 'gone' is not exported by u",
+					["src/a.ts:1 partial-host-module", "src/b.ts:3 'gone' is not exported by u"],
+					"/r: 2 gate failures",
+				),
+			),
+		);
 	});
 
 	test("reports a failure outside the stages as setup when the job failed and no stage did", () => {
 		const run = observeRun({ steps: steps({ deps: "skipped" }), jobStatus: "failure", logs: directory({}), gateSummary: undefined });
-		expect(run.kind === "failed" && run.at).toEqual({ kind: "setup" });
+		expect(run).toEqual({ kind: "setup-failed" });
 	});
 
 	test("passes when the job succeeded", () => {
@@ -83,17 +131,12 @@ describe("observeRun", () => {
 			logs: directory({ "gate.log": "/r: shape plugin-single\n/r: 2 gate failures\n" }),
 			gateSummary: { hostPackages: [], failures: [{ message: "index.ts:3 'x': 'y' is not exported by z" }, { message: "second" }] },
 		});
-		expect(run.kind === "failed" && run.head).toBe("index.ts:3 'x': 'y' is not exported by z");
+		expect(run.kind === "stages-failed" && run.stages[0].head).toBe("index.ts:3 'x': 'y' is not exported by z");
 	});
 
 	test("keeps the stage and says so when the failing stage left no log", () => {
 		const run = observeRun({ steps: steps({ install: "failure" }), jobStatus: "failure", logs: directory({}), gateSummary: undefined });
-		expect(run).toEqual({
-			kind: "failed",
-			at: { kind: "stage", stage: "install" },
-			head: "(no log captured)",
-			excerpt: "(no log captured)",
-		});
+		expect(run).toEqual(stagesFailed(stage("install", "(no log captured)")));
 	});
 });
 
@@ -174,6 +217,10 @@ describe("hostVersions", () => {
 			source: "node_modules",
 			packages: [{ name: "@oh-my-pi/pi-utils", version: "19.2.1" }],
 		});
+		expect(hostVersions(root, steps({ install: "success", update: "skipped" }), undefined)).toEqual({
+			source: "node_modules",
+			packages: [{ name: "@oh-my-pi/pi-utils", version: "19.2.1" }],
+		});
 		expect(hostVersions(root, steps({ install: "success", update: "failure" }), undefined)).toEqual({
 			source: "bun.lock",
 			packages: [{ name: "@oh-my-pi/pi-utils", version: "19.1.0" }],
@@ -187,7 +234,7 @@ describe("hostVersions", () => {
 });
 
 describe("tracking state machine", () => {
-	const failure: Failure = { kind: "failed", at: { kind: "stage", stage: "update" }, head: "error: boom", excerpt: "error: boom" };
+	const failure = stagesFailed(stage("update", "error: boom"));
 	const versions = { source: "bun.lock", packages: [{ name: "@oh-my-pi/pi-coding-agent", version: "19.2.1" }] } as const;
 	const observed = observe(failure, versions);
 	const fingerprint = fingerprintOf(failure, versions);
@@ -210,12 +257,19 @@ describe("tracking state machine", () => {
 		expect(decide({ kind: "passed" }, undefined)).toEqual({ kind: "noop" });
 	});
 
-	test("changes the fingerprint with the stage, the error head or the versions, and only with them", () => {
-		expect(fingerprintOf({ ...failure, excerpt: "other output" }, versions)).toBe(fingerprint);
-		expect(fingerprintOf({ ...failure, at: { kind: "stage", stage: "install" } }, versions)).not.toBe(fingerprint);
-		expect(fingerprintOf({ ...failure, head: "error: other" }, versions)).not.toBe(fingerprint);
+	test("changes the fingerprint with the failed stages, their signatures or the versions, and only with them", () => {
+		expect(fingerprintOf(stagesFailed(stage("update", "error: boom", ["error: boom"], "other output")), versions)).toBe(fingerprint);
+		expect(fingerprintOf(stagesFailed(stage("install", "error: boom")), versions)).not.toBe(fingerprint);
+		expect(fingerprintOf(stagesFailed(stage("update", "error: other")), versions)).not.toBe(fingerprint);
+		expect(fingerprintOf(stagesFailed(stage("update", "error: boom"), stage("gate", "x")), versions)).not.toBe(fingerprint);
 		expect(fingerprintOf(failure, { source: "bun.lock", packages: [{ name: "@oh-my-pi/pi-coding-agent", version: "19.3.0" }] })).not.toBe(
 			fingerprint,
+		);
+		const typecheck = (diagnostics: readonly string[]): string =>
+			fingerprintOf(stagesFailed(stage("typecheck", "first", diagnostics), stage("gate", "g", ["g"])), versions);
+		expect(typecheck(["a.ts(1,1): error TS1", "b.ts(2,2): error TS2"])).not.toBe(typecheck(["a.ts(1,1): error TS1"]));
+		expect(typecheck(["a.ts(1,1): error TS1"])).toBe(
+			fingerprintOf(stagesFailed(stage("typecheck", "another head", ["a.ts(1,1): error TS1"]), stage("gate", "g", ["g"])), versions),
 		);
 	});
 
@@ -274,8 +328,51 @@ describe("tracking state machine", () => {
 	});
 });
 
+describe("issue text", () => {
+	const versions = { source: "gate-summary", packages: [{ name: "@oh-my-pi/pi-coding-agent", version: "19.4.9" }] } as const;
+	const merged = stagesFailed(
+		stage("typecheck", "a.ts(1,1): error TS2305: gone", ["a.ts(1,1): error TS2305: gone", "b.ts(2,2): error TS2339: x"], "tsc output"),
+		stage("gate", "a.ts:1 'gone' is not exported", ["a.ts:1 'gone' is not exported"], "gate output"),
+	);
+
+	test("writes the type-check diagnostics and the gate failures into one body under the stages that failed", () => {
+		const ctx: Context = { subject: "oh-my-omp/omp-x", scope: "repo", runUrl: "https://run", now: new Date("2026-12-01T18:00:00Z") };
+		const body = bodyOf({
+			ctx,
+			failure: merged,
+			versions,
+			fingerprint: fingerprintOf(merged, versions),
+			firstFailed: ctx.now.toISOString(),
+		});
+		const lines = body.split("\n");
+		expect(lines[0]).toBe(markerOf("repo"));
+		expect(lines).toContain("| 失败阶段 | `typecheck`（`bun run typecheck`）、`gate`（`bun deps.ts gate --summary`） |");
+		expect(lines.filter((line) => line.startsWith("## "))).toEqual([
+			"## `typecheck`（`bun run typecheck`）",
+			"## `gate`（`bun deps.ts gate --summary`）",
+			"## @oh-my-pi 版本",
+		]);
+		expect(body).toContain("失败明细（2 条）：\n\n```text\na.ts(1,1): error TS2305: gone\nb.ts(2,2): error TS2339: x\n```");
+		expect(body).toContain("```text\ngate output\n```");
+		expect(titleOf(ctx, merged, versions)).toBe("omomp-check 失败：oh-my-omp/omp-x · typecheck+gate · @oh-my-pi/pi-coding-agent@19.4.9");
+		expect(changeComment({ ctx, failure: merged, versions, previous: "0", fingerprint: "1" })).toContain(
+			"typecheck: a.ts(1,1): error TS2305: gone\ngate: a.ts:1 'gone' is not exported",
+		);
+	});
+
+	test("tracks a trace-e2e failure under its own marker and title", () => {
+		const ctx: Context = { subject: "oh-my-omp/shared", scope: "trace-e2e", runUrl: undefined, now: new Date("2026-12-01T18:00:00Z") };
+		const failure = stagesFailed(stage("e2e", "(fail) harness e2e > todo tool"));
+		const body = bodyOf({ ctx, failure, versions, fingerprint: fingerprintOf(failure, versions), firstFailed: ctx.now.toISOString() });
+		expect(titleOf(ctx, failure, versions)).toBe("omomp trace-e2e 失败：oh-my-omp/shared · e2e · @oh-my-pi/pi-coding-agent@19.4.9");
+		const issues = [{ number: 4, url: "trace", body }];
+		expect(findTracked(issues, "trace-e2e")?.url).toBe("trace");
+		expect(findTracked(issues, "shared")).toBeUndefined();
+	});
+});
+
 describe("refreshedBody", () => {
-	const failure: Failure = { kind: "failed", at: { kind: "stage", stage: "test" }, head: "error: x", excerpt: "first run output" };
+	const failure = stagesFailed(stage("test", "error: x", ["error: x"], "first run output"));
 	const versions = { source: "none" } as const;
 	const first: Context = { subject: "s", scope: "repo", runUrl: "https://run/1", now: new Date("2026-11-26T18:02:00Z") };
 	const body = bodyOf({
