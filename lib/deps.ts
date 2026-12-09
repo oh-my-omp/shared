@@ -10,7 +10,15 @@ export type DependencyProblem =
 
 export type ShimProblem = { readonly file: string; readonly line: number; readonly module: string };
 
-export type Manifest = { readonly sections: ReadonlyMap<DependencySection, ReadonlyMap<string, string>> };
+export type Manifest = { readonly sections: ReadonlyMap<DependencySection, ReadonlyMap<string, string>>; readonly bin: boolean };
+
+export type HostImport = { readonly package: string; readonly file: string; readonly line: number };
+
+export type HostImportProblem = {
+	readonly import: HostImport;
+	readonly accepted: readonly DependencySection[];
+	readonly declaredIn: readonly DependencySection[];
+};
 
 const LEGACY_NAME = /^(?:@earendil-works\/|@mariozechner\/|typebox$|@sinclair\/typebox$)/;
 const GIT_SPEC = /^(?:github:|gitlab:|bitbucket:|git\+|git:\/\/|git@|https?:\/\/\S+\.git(?:#|$))/;
@@ -50,7 +58,9 @@ export function parseManifest(
 		sections.set(section, entries);
 	}
 	if (problems.length > 0) return { ok: false, problems };
-	return { ok: true, manifest: { sections } };
+	const bin: unknown = Reflect.get(value, "bin");
+	const hasBin = (typeof bin === "string" && bin !== "") || (typeof bin === "object" && bin !== null && Object.keys(bin).length > 0);
+	return { ok: true, manifest: { sections, bin: hasBin } };
 }
 
 function unpinnedGit(spec: string): boolean {
@@ -88,6 +98,35 @@ export function hostPackages(manifest: Manifest): string[] {
 		for (const name of entries.keys()) if (name.startsWith(HOST_SCOPE)) names.add(name);
 	}
 	return [...names].sort();
+}
+
+export function everyHostPackage(manifest: Manifest, installed: readonly string[]): string[] {
+	const names = new Set(installed.filter((name) => name.startsWith(HOST_SCOPE)));
+	for (const entries of manifest.sections.values()) {
+		for (const name of entries.keys()) if (name.startsWith(HOST_SCOPE)) names.add(name);
+	}
+	return [...names].sort();
+}
+
+export function hostImportProblems(manifest: Manifest, imports: readonly HostImport[]): HostImportProblem[] {
+	const accepted: readonly DependencySection[] = manifest.bin ? ["devDependencies", "dependencies"] : ["devDependencies"];
+	const reported = new Set<string>();
+	const problems: HostImportProblem[] = [];
+	for (const found of imports) {
+		if (reported.has(found.package)) continue;
+		if (accepted.some((section) => manifest.sections.get(section)?.has(found.package) === true)) continue;
+		reported.add(found.package);
+		const declaredIn = DEPENDENCY_SECTIONS.filter((section) => manifest.sections.get(section)?.has(found.package) === true);
+		problems.push({ import: found, accepted, declaredIn });
+	}
+	return problems;
+}
+
+export function describeHostImportProblem(problem: HostImportProblem): string {
+	const { file, line } = problem.import;
+	const where =
+		problem.declaredIn.length === 0 ? "package.json does not declare it" : `it is declared only in ${problem.declaredIn.join(", ")}`;
+	return `${file}:${line} imports ${problem.import.package}, which ${problem.accepted.join(" or ")} must declare so the type check installs it; ${where}`;
 }
 
 export function shimProblems(file: string, text: string): ShimProblem[] {

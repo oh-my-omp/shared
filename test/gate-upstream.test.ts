@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Manifest, parseManifest } from "../lib/deps.ts";
-import type { OmpEntries } from "../lib/gate/model.ts";
+import { type OmpEntries, stageOf, type UpstreamFailure } from "../lib/gate/model.ts";
 import { openTsHost } from "../lib/gate/ts-project.ts";
 import { checkUpstreamExports } from "../lib/gate/upstream.ts";
 
@@ -51,6 +51,126 @@ const INTERNAL = write("test/internal.ts", `import { sdkEntry } from "@oh-my-pi/
 const UNMANIFESTED = write(
 	"agent/unmanifested.ts",
 	[`import { z } from "@oh-my-pi/omptype/zod";`, `import "@oh-my-pi/pi-wire";`, ``].join("\n"),
+);
+
+const MEMBERS = write(
+	"agent/members.ts",
+	[
+		`import * as utils from "@oh-my-pi/pi-utils";`,
+		`import type * as UtilsModule from "@oh-my-pi/pi-utils";`,
+		`import type * as Agent from "@oh-my-pi/pi-coding-agent";`,
+		`export const logger = utils.logger;`,
+		`export const absent = utils["notExportedByUtils"];`,
+		`export const { getAgentDir, alsoAbsent } = utils;`,
+		`export type Guard = Partial<Pick<typeof UtilsModule, "logger" | "pickedAbsent">>;`,
+		`export type ShimGuard = Pick<typeof Agent, "keyText" | "shimAbsent">;`,
+		`export async function load(): Promise<unknown> {`,
+		`	const { logger: dynamicLogger, dynamicAbsent } = await import("@oh-my-pi/pi-utils");`,
+		`	const module = await import("@oh-my-pi/pi-utils");`,
+		`	const fromBinding = module.boundAbsent;`,
+		`	const awaited = (await import("@oh-my-pi/pi-utils")).awaitedAbsent;`,
+		`	const thenned = await import("@oh-my-pi/pi-utils").then((loaded) => loaded.thenAbsent);`,
+		`	const untracked = await Promise.all([import("@oh-my-pi/pi-utils")]);`,
+		`	return [dynamicLogger, dynamicAbsent, module.logger, fromBinding, awaited, thenned, untracked];`,
+		`}`,
+		``,
+	].join("\n"),
+);
+const HOST_TYPES = write(
+	"agent/host-types.ts",
+	[`import type * as UtilsModule from "@oh-my-pi/pi-utils";`, `export type { UtilsModule };`, ``].join("\n"),
+);
+const PARTIAL = write(
+	"agent/partial.ts",
+	[
+		`import type * as UtilsModule from "@oh-my-pi/pi-utils";`,
+		`import type { UtilsModule as Reexported } from "./host-types.ts";`,
+		`export type Bare = Partial<typeof UtilsModule>;`,
+		`export type ViaImportType = Partial<typeof import("@oh-my-pi/pi-utils")>;`,
+		`export type ViaReexport = Partial<typeof Reexported>;`,
+		`export type Guarded = Partial<Pick<typeof UtilsModule, "logger">>;`,
+		`export type ReexportPick = Partial<Pick<typeof Reexported, "reexportAbsent">>;`,
+		`export type Local = Partial<{ readonly a: 1 }>;`,
+		`export async function load(): Promise<unknown> {`,
+		`	const loose: Partial<typeof UtilsModule> = await import("@oh-my-pi/pi-utils");`,
+		`	return loose.looseAbsent;`,
+		`}`,
+		``,
+	].join("\n"),
+);
+const OMPTYPE = write(
+	"agent/omptype.ts",
+	[
+		`import { z } from "@oh-my-pi/omptype/zod";`,
+		`import { nothing } from "@oh-my-pi/omptype/no-such-module";`,
+		`export const used = [z, nothing];`,
+		``,
+	].join("\n"),
+);
+
+const grown = path.join(scratch, "grown");
+const grownAgent = path.join(grown, "node_modules", "@oh-my-pi", "pi-coding-agent");
+const grownFresh = path.join(grown, "node_modules", "@oh-my-pi", "pi-fresh");
+write("package.json", JSON.stringify({ name: "@oh-my-pi/pi-coding-agent", version: "0.0.0", type: "module" }), grownAgent);
+write(
+	"scripts/legacy-pi-virtual-module.ts",
+	[
+		"export function collectBundledPiEntries() {",
+		`\treturn [{ key: "@oh-my-pi/pi-fresh", importSpecifier: "@oh-my-pi/pi-fresh" }, { key: "@oh-my-pi/pi-fresh/listed", importSpecifier: "@oh-my-pi/pi-fresh/listed" }];`,
+		"}",
+		"",
+	].join("\n"),
+	grownAgent,
+);
+write(
+	"package.json",
+	JSON.stringify({
+		name: "@oh-my-pi/pi-fresh",
+		version: "0.0.0",
+		type: "module",
+		exports: { ".": "./index.ts", "./listed": "./listed.ts", "./unlisted": "./unlisted.ts" },
+	}),
+	grownFresh,
+);
+write("index.ts", "export const root = 1;\n", grownFresh);
+write("listed.ts", "export const listed = 1;\n", grownFresh);
+write("unlisted.ts", "export const unlisted = 1;\n", grownFresh);
+write("package.json", JSON.stringify({ name: "grown" }), grown);
+const GROWN = write(
+	"index.ts",
+	[
+		`import { root } from "@oh-my-pi/pi-fresh";`,
+		`import { listed } from "@oh-my-pi/pi-fresh/listed";`,
+		`import { unlisted } from "@oh-my-pi/pi-fresh/unlisted";`,
+		`export const used = [root, listed, unlisted];`,
+		``,
+	].join("\n"),
+	grown,
+);
+
+const plugins = path.join(scratch, "plugins");
+const terminal = path.join(plugins, "node_modules", "omp-fake-terminal");
+write("package.json", JSON.stringify({ name: "omp-fake-terminal", type: "module" }), terminal);
+write("src/host.ts", "export function startTerminal(): void {}\nexport type TerminalId = string;\n", terminal);
+write(
+	"package.json",
+	JSON.stringify({ name: "omp-fake-remote", devDependencies: { "omp-fake-terminal": "github:oh-my-omp/omp-fake-terminal" } }),
+	plugins,
+);
+const REMOTE = write(
+	"src/remote.ts",
+	[
+		`import { startTerminal, stopTerminal } from "omp-fake-terminal/src/host.ts";`,
+		`import type { TerminalGone, TerminalId } from "omp-fake-terminal/src/host.ts";`,
+		`import { gone } from "omp-fake-terminal/src/gone.ts";`,
+		`import * as terminalHost from "omp-fake-terminal/src/host.ts";`,
+		`import { undeclared } from "omp-undeclared/src/x.ts";`,
+		`import { own } from "omp-fake-remote/src/own.ts";`,
+		`export const used = [startTerminal, stopTerminal, gone, terminalHost.startTerminal, terminalHost.namespaceAbsent, undeclared, own];`,
+		`export type Ids = [TerminalId, TerminalGone];`,
+		``,
+	].join("\n"),
+	plugins,
 );
 
 const EVERY_SOURCE: OmpEntries = { kind: "every-source" };
@@ -244,7 +364,7 @@ describe("checkUpstreamExports", () => {
 		}
 	});
 
-	test("rejects every non-bundled @oh-my-pi package when no manifest declares it", async () => {
+	test("takes omptype as bundled from the module table and rejects a non-bundled @oh-my-pi package no manifest declares", async () => {
 		const result = await checkUpstreamExports({
 			root,
 			entries: EVERY_SOURCE,
@@ -256,11 +376,6 @@ describe("checkUpstreamExports", () => {
 			failures: [
 				{
 					kind: "undeclared-package",
-					site: { file: "agent/unmanifested.ts", line: 1, specifier: "@oh-my-pi/omptype/zod" },
-					package: "@oh-my-pi/omptype",
-				},
-				{
-					kind: "undeclared-package",
 					site: { file: "agent/unmanifested.ts", line: 2, specifier: "@oh-my-pi/pi-wire" },
 					package: "@oh-my-pi/pi-wire",
 				},
@@ -268,6 +383,107 @@ describe("checkUpstreamExports", () => {
 			nonProduction: [],
 			ompLoaded: 1,
 		});
+	});
+});
+
+function missing(result: { readonly failures: readonly UpstreamFailure[] }): string[] {
+	return result.failures.map((failure) => {
+		switch (failure.kind) {
+			case "missing-export":
+			case "type-only-export":
+			case "missing-type-export":
+				return `${failure.kind} ${failure.site.file}:${failure.site.line} ${failure.symbol}`;
+			case "partial-host-module":
+				return `${failure.kind} ${failure.file}:${failure.line} ${failure.text}`;
+			case "module-table-unavailable":
+				return `${failure.kind} ${failure.reason}`;
+			default:
+				return `${failure.kind} ${failure.site.file}:${failure.site.line} ${failure.site.specifier}`;
+		}
+	});
+}
+
+describe("checkUpstreamExports member-level checks", () => {
+	test("checks namespace members, destructuring, Pick keys and dynamic import() uses against the runtime target", async () => {
+		const result = await checkUpstreamExports({ root, entries: EVERY_SOURCE, manifest: declared, sources: sources([MEMBERS]), host });
+		expect(missing(result)).toEqual([
+			"missing-export agent/members.ts:5 notExportedByUtils",
+			"missing-export agent/members.ts:6 alsoAbsent",
+			"missing-export agent/members.ts:7 pickedAbsent",
+			"missing-export agent/members.ts:8 shimAbsent",
+			"missing-export agent/members.ts:10 dynamicAbsent",
+			"missing-export agent/members.ts:12 boundAbsent",
+			"missing-export agent/members.ts:13 awaitedAbsent",
+			"missing-export agent/members.ts:14 thenAbsent",
+		]);
+		const shim = result.failures.find((failure) => failure.kind === "missing-export" && failure.symbol === "shimAbsent");
+		expect(shim?.kind === "missing-export" ? shim.target : "").toEndWith("legacy-pi-coding-agent-shim.ts");
+	});
+
+	test("fails a bare Partial<typeof M> over a host module in any spelling and keeps Partial<Pick<typeof M, ...>>", async () => {
+		const result = await checkUpstreamExports({
+			root,
+			entries: EVERY_SOURCE,
+			manifest: declared,
+			sources: sources([PARTIAL, HOST_TYPES]),
+			host,
+		});
+		expect(missing(result)).toEqual([
+			"partial-host-module agent/partial.ts:3 Partial<typeof UtilsModule>",
+			'partial-host-module agent/partial.ts:4 Partial<typeof import("@oh-my-pi/pi-utils")>',
+			"partial-host-module agent/partial.ts:5 Partial<typeof Reexported>",
+			"missing-export agent/partial.ts:7 reexportAbsent",
+			"partial-host-module agent/partial.ts:10 Partial<typeof UtilsModule>",
+			"missing-export agent/partial.ts:11 looseAbsent",
+		]);
+	});
+
+	test("reads omptype subpaths the installed manifest exports only under bun conditions, and still fails a missing one", async () => {
+		const result = await checkUpstreamExports({ root, entries: EVERY_SOURCE, manifest: undefined, sources: sources([OMPTYPE]), host });
+		expect(missing(result)).toEqual(["unbundled-subpath agent/omptype.ts:2 @oh-my-pi/omptype/no-such-module"]);
+	});
+});
+
+describe("checkUpstreamExports with a module table that grows a bundled package", () => {
+	test("treats every package the table names as bundled without a declaration and fails its unlisted subpaths", async () => {
+		const grownHost = openTsHost(grown);
+		try {
+			const result = await checkUpstreamExports({
+				root: grown,
+				entries: EVERY_SOURCE,
+				manifest: undefined,
+				sources: sources([GROWN]),
+				host: grownHost,
+			});
+			expect(missing(result)).toEqual(["unbundled-subpath index.ts:3 @oh-my-pi/pi-fresh/unlisted"]);
+		} finally {
+			await grownHost.close();
+		}
+	});
+});
+
+describe("checkUpstreamExports cross-plugin imports", () => {
+	test("resolves other omp-* packages, checks their exported values, types and namespace members, and ignores its own name", async () => {
+		const pluginHost = openTsHost(plugins);
+		try {
+			const result = await checkUpstreamExports({
+				root: plugins,
+				entries: EVERY_SOURCE,
+				manifest: manifestFor({ devDependencies: { "omp-fake-terminal": "github:oh-my-omp/omp-fake-terminal" } }),
+				sources: sources([REMOTE]),
+				host: pluginHost,
+			});
+			expect(missing(result)).toEqual([
+				"missing-export src/remote.ts:1 stopTerminal",
+				"missing-type-export src/remote.ts:2 TerminalGone",
+				"unresolved-target src/remote.ts:3 omp-fake-terminal/src/gone.ts",
+				"undeclared-package src/remote.ts:5 omp-undeclared/src/x.ts",
+				"missing-export src/remote.ts:7 namespaceAbsent",
+			]);
+			expect(result.failures.map(stageOf)).toEqual(Array(5).fill("cross-plugin-exports"));
+		} finally {
+			await pluginHost.close();
+		}
 	});
 });
 

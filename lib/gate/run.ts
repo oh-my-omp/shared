@@ -7,6 +7,7 @@ import { checkChainedCasts } from "./casts.ts";
 import { checkCrossExtensionImports } from "./cross-extension.ts";
 import { checkEntries } from "./entries.ts";
 import { checkExemptCoverage, SHARED_ROOT } from "./exempt-coverage.ts";
+import { checkHostInternals, probeTests } from "./host-internals.ts";
 import {
 	type CachePrefixExemption,
 	describeFailure,
@@ -22,12 +23,16 @@ import {
 } from "./model.ts";
 import { checkNativeRender } from "./render.ts";
 import { collectSources, deriveShape, ompEntries } from "./scope.ts";
+import { checkToolEntry } from "./tool-entry.ts";
 import type { TsHost } from "./ts-project.ts";
 import { openTsHost } from "./ts-project.ts";
 import { checkUpstreamExports } from "./upstream.ts";
 
 const GATES: readonly GateName[] = [
 	"upstream-exports",
+	"cross-plugin-exports",
+	"host-internals",
+	"tool-entry",
 	"extension-entries",
 	"cross-extension-imports",
 	"test-presence",
@@ -60,7 +65,8 @@ async function astGates(
 	const entries = entriesOf(shape);
 	const absolute = (file: string) => path.join(root, file);
 	const production = sources.production.map(absolute);
-	const project = await host.open([...new Set([...production, ...entries.map(absolute).filter((file) => existsSync(file))])]);
+	const probes = probeTests(sources.tests).map(absolute);
+	const project = await host.open([...new Set([...production, ...entries.map(absolute).filter((file) => existsSync(file)), ...probes])]);
 	const failures: GateFailure[] = [];
 	const skipped: Skip[] = [];
 	switch (shape.kind) {
@@ -82,6 +88,8 @@ async function astGates(
 			skipped.push({ gate: "cross-extension-imports", reason: `shape ${shape.kind} holds a single extension or none` });
 	}
 	if (sources.tests.length === 0) failures.push({ kind: "no-tests" });
+	failures.push(...(await checkToolEntry({ root, production, project })));
+	failures.push(...(await checkHostInternals({ root, production, tests: sources.tests, project })));
 	failures.push(...(await checkChainedCasts({ root, production, project })));
 	failures.push(...(await checkNativeRender({ root, production, project })));
 	const cachePrefix = await checkCachePrefix({ root, production, project });
