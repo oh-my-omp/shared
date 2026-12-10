@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { z } from "@oh-my-pi/omptype/zod";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { PolicedSnapshot, PrefixViolation } from "./prefix-oracle.ts";
 import { HARNESS_MODEL_ID, type HarnessProvider, type ProviderDiagnostic } from "./provider-server.ts";
@@ -59,6 +60,18 @@ const EXIT_GRACE_MS = 10_000;
 const REPORTED_LOG_LEVELS: Readonly<Record<string, true>> = { error: true, warn: true };
 const STRIPPED_ENV = ["NODE_ENV", "BUN_ENV", "PI_TEST_RUNTIME", "PI_CODING_AGENT_DIR"] as const;
 
+const SessionEntriesSchema = z.object({
+	entries: z.array(
+		z.object({
+			id: z.string(),
+			parentId: z.union([z.string(), z.null()]),
+			type: z.string(),
+			message: z.object({ role: z.string() }).optional(),
+		}),
+	),
+	leafId: z.union([z.string(), z.null()]),
+});
+
 type Waiter = { readonly test: (frame: RpcFrame) => boolean; readonly resolve: (frame: RpcFrame) => void };
 
 type Channel = {
@@ -68,7 +81,7 @@ type Channel = {
 	wait(test: (frame: RpcFrame) => boolean, timeoutMs: number): Promise<RpcFrame | undefined>;
 };
 
-function modelsYaml(baseUrl: string, api: WireApi): string {
+function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provider-native"): string {
 	return `${JSON.stringify(
 		{
 			providers: {
@@ -86,6 +99,7 @@ function modelsYaml(baseUrl: string, api: WireApi): string {
 							contextWindow: 200_000,
 							maxTokens: 8_192,
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							...(compaction === "provider-native" ? { remoteCompaction: { v2StreamingEnabled: true } } : {}),
 						},
 					],
 				},
@@ -98,7 +112,7 @@ function modelsYaml(baseUrl: string, api: WireApi): string {
 
 export async function prepareAgentDir(provider: HarnessProvider, spec: ScenarioSpec): Promise<string> {
 	const agentDir = await mkdtemp(path.join(TEMP_ROOT, `omomp-harness-${spec.id}-`));
-	await writeFile(path.join(agentDir, "models.yml"), modelsYaml(provider.baseUrl(spec.id, spec.api), spec.api));
+	await writeFile(path.join(agentDir, "models.yml"), modelsYaml(provider.baseUrl(spec.id, spec.api), spec.api, spec.compaction ?? "local"));
 	const config = {
 		skills: { enabled: false },
 		startup: { showSplash: false, setupWizard: false },
@@ -255,11 +269,33 @@ async function runPromptAbort(
 	return awaitPromptResult(channel, id, index, timeoutMs, "aborted");
 }
 
+async function branchToStart(channel: Channel, index: number, timeoutMs: number): Promise<HostDiagnostic[]> {
+	const id = `harness-step-${index}`;
+	const listed = await acknowledged(channel, { id: `${id}-entries`, type: "get_entries" }, index, timeoutMs);
+	if (Array.isArray(listed)) return listed;
+	const parsed = SessionEntriesSchema.safeParse(listed.data);
+	if (!parsed.success) return [{ kind: "rpc-rejected", step: index, command: "get_entries", error: parsed.error.message }];
+	const byId = new Map(parsed.data.entries.map((entry) => [entry.id, entry]));
+	const branch: (typeof parsed.data.entries)[number][] = [];
+	for (let at = parsed.data.leafId; at !== null; ) {
+		const entry = byId.get(at);
+		if (entry === undefined) break;
+		branch.unshift(entry);
+		at = entry.parentId;
+	}
+	const first = branch.find((entry) => entry.type === "message" && entry.message?.role === "user");
+	if (first === undefined)
+		return [{ kind: "rpc-rejected", step: index, command: "navigate_tree", error: "the branch holds no user message" }];
+	const moved = await acknowledged(channel, { id, type: "navigate_tree", entryId: first.id, summarize: false }, index, timeoutMs);
+	return Array.isArray(moved) ? moved : [];
+}
+
 type StepHost = { readonly channel: Channel; readonly served: (rule: number, timeoutMs: number) => Promise<boolean> };
 
 async function runStep(host: StepHost, step: DriverStep, index: number, timeoutMs: number): Promise<HostDiagnostic[]> {
 	const { channel } = host;
 	if (step.kind === "prompt_abort") return runPromptAbort(channel, step, index, timeoutMs);
+	if (step.kind === "branch_to_start") return branchToStart(channel, index, timeoutMs);
 	if (step.kind === "await_rule") {
 		return (await host.served(step.rule, timeoutMs)) ? [] : [{ kind: "step-timeout", step: index, waitingFor: `rule ${step.rule}` }];
 	}

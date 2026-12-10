@@ -8,7 +8,7 @@ import { type CompactHostContext, defineStatefulHarnessHandoff, getSharedCompact
 import { createDeltaStream, type Delta, type DeltaStream } from "../../src/context-delta.ts";
 import type { PrefixPolicy } from "./prefix-oracle.ts";
 import { type DriverStep, messageTexts, type Predicate, type RpcScenarioSpec, type ScenarioRule } from "./scenario.ts";
-import { PROBE_HANDOFF_SOURCE, PROBE_SOURCE, type ProbePlan, TRACE_PLAN_ENV, TRACE_TOOLS_COMMAND } from "./trace-probe.ts";
+import { PROBE_SOURCE, type ProbePlan, probeHandoffSource, TRACE_PLAN_ENV, TRACE_TOOLS_COMMAND } from "./trace-probe.ts";
 import type { ModelAction, ToolCallSpec, WireApi, WireRequestSnapshot } from "./wire-schema.ts";
 
 export type Emit = { readonly kind: "silent" } | { readonly kind: "retract" } | { readonly kind: "body"; readonly body: string };
@@ -76,11 +76,19 @@ export type ChannelBOptions = {
 	readonly toolNames: Readonly<Record<string, string>>;
 };
 
+export type CompactionPlan =
+	| { readonly kind: "none" }
+	| { readonly kind: "local" | "provider-native"; readonly rule: number; readonly count: number };
+
+export type BranchCut = { readonly rule: number; readonly dropped: string };
+
 export type CompiledScenario = {
 	readonly spec: RpcScenarioSpec;
 	readonly env: Readonly<Record<string, string>>;
 	readonly plan: ProbePlan;
 	readonly expectations: readonly WireExpectation[];
+	readonly compaction: CompactionPlan;
+	readonly branchCuts: readonly BranchCut[];
 };
 
 export class ItfShapeError extends Error {
@@ -98,6 +106,8 @@ export const TRACE_TOOL_REGISTRY: readonly { readonly name: string; readonly sou
 ];
 
 export const SUMMARIZER_SYSTEM = "Summarize user";
+
+export const COMPACTION_TRIGGER = "compaction_trigger";
 
 const MODEL = {
 	toolCalls: ["t1", "t2"],
@@ -652,6 +662,45 @@ function realDelta(delta: Delta): string | null {
 	return delta.kind === "text" ? delta.body : null;
 }
 
+function compactionPlan(trace: ProtocolTrace, api: WireApi): CompactionPlan {
+	const local = trace.actions.filter((action) => action.kind === "local_compact").length;
+	const remote = trace.actions.filter((action) => action.kind === "remote_compact").length;
+	if (local > 0 && remote > 0) {
+		throw new TraceCompileError("channel B drives one compaction kind per trace: omp picks the /compact method from the model config");
+	}
+	if (remote > 0 && api !== "openai-responses") {
+		throw new TraceCompileError(
+			`channel B drives remote_compact on openai-responses only: omp has no provider-native compaction for ${api}`,
+		);
+	}
+	if (remote > 0) return { kind: "provider-native", rule: 0, count: remote };
+	if (local > 0) return { kind: "local", rule: 0, count: local };
+	return { kind: "none" };
+}
+
+function compactionRules(compaction: CompactionPlan): ScenarioRule[] {
+	switch (compaction.kind) {
+		case "none":
+			return [];
+		case "local":
+			return [
+				{
+					when: { kind: "containsText", text: SUMMARIZER_SYSTEM, scope: "system" },
+					action: { kind: "emit_text", text: SUMMARY_REPLY },
+					prefixPolicy: "reset-expected",
+				},
+			];
+		case "provider-native":
+			return [
+				{
+					when: { kind: "containsText", text: COMPACTION_TRIGGER, scope: "last-message" },
+					action: { kind: "emit_remote_compaction", replacementHistory: [] },
+					prefixPolicy: "reset-expected",
+				},
+			];
+	}
+}
+
 export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions): CompiledScenario {
 	const pluginSources = new Set(
 		trace.actions.flatMap((action) =>
@@ -660,19 +709,15 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 	);
 	if (pluginSources.size > 1)
 		throw new TraceCompileError(`channel B drives one plugin source, the trace has ${[...pluginSources].join(", ")}`);
-	if (trace.handoffs.length > 1) throw new TraceCompileError("channel B registers at most one compact handoff");
+	const compaction = compactionPlan(trace, options.api);
 	const prompts: Delta[] = [];
 	const toolResults: { toolCallId: string; delta: Delta }[] = [];
 	const toolSets: string[][] = [];
 	const driverSteps: DriverStep[] = [];
-	const rules: ScenarioRule[] = [
-		{
-			when: { kind: "containsText", text: SUMMARIZER_SYSTEM, scope: "system" },
-			action: { kind: "emit_text", text: SUMMARY_REPLY },
-			prefixPolicy: "reset-expected",
-		},
-	];
+	const branchCuts: BranchCut[] = [];
+	const rules: ScenarioRule[] = compactionRules(compaction);
 	const replies = new Map<number, ModelAction>();
+	let cutPending: string | undefined;
 	const expectations: WireExpectation[] = [];
 	const wanted = new Map<string, string | null>();
 	let policy: PrefixPolicy = "strict-append";
@@ -688,7 +733,11 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 		rules.push({ when, action: { kind: "emit_text", text: "ok" }, prefixPolicy: policy, times: 1 });
 		policy = "strict-append";
 		for (const [source, effective] of wanted) expectations.push({ rule, source, effective });
-		if (handoffHeld && trace.handoffs.length === 1) expectations.push({ rule, source: PROBE_HANDOFF_SOURCE, effective: trace.handoffBody });
+		if (handoffHeld) {
+			for (const handoff of trace.handoffs) {
+				expectations.push({ rule, source: probeHandoffSource(handoff.pluginId), effective: trace.handoffBody });
+			}
+		}
 		return rule;
 	};
 	const realTool = (name: string): string => {
@@ -713,7 +762,9 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 				driverSteps.push(aborts ? { kind: "prompt_abort", text, afterToolResults: results } : { kind: "prompt", text });
 				handoffHeld = handoffHeld || handoffArmed;
 				handoffArmed = false;
-				request({ kind: "containsText", text: promptMarker(prompts.length), scope: "messages" });
+				const rule = request({ kind: "containsText", text: promptMarker(prompts.length), scope: "messages" });
+				if (cutPending !== undefined) branchCuts.push({ rule, dropped: cutPending });
+				cutPending = undefined;
 				break;
 			}
 			case "tool_call": {
@@ -722,15 +773,13 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 				open = new Set(action.calls);
 				completed = new Set();
 				const batchEnd = trace.actions.findIndex((next, index) => index > step && next.kind !== "tool_result_delta");
-				const finished = new Set(
-					trace.actions
-						.slice(step + 1, batchEnd >= 0 ? batchEnd : undefined)
-						.flatMap((next) => (next.kind === "tool_result_delta" ? [next.call] : [])),
-				);
+				const finished = trace.actions
+					.slice(step + 1, batchEnd >= 0 ? batchEnd : undefined)
+					.flatMap((next) => (next.kind === "tool_result_delta" ? [next.call] : []));
 				const callOf = (call: string, command: string): ToolCallSpec => ({ id: `${call}-${batch}`, name: FAST_TOOL, args: { command } });
 				const calls = [
-					...action.calls.filter((call) => finished.has(call)).map((call) => callOf(call, `printf ${call}-${batch}`)),
-					...action.calls.filter((call) => !finished.has(call)).map((call) => callOf(call, SLOW_COMMAND)),
+					...finished.map((call) => callOf(call, `printf ${call}-${batch}`)),
+					...action.calls.filter((call) => !finished.includes(call)).map((call) => callOf(call, SLOW_COMMAND)),
 				];
 				replies.set(rule, calls.length === 0 ? { kind: "emit_text", text: "ok" } : { kind: "emit_tool_calls", calls });
 				break;
@@ -751,10 +800,22 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 				open = new Set();
 				break;
 			case "local_compact":
+			case "remote_compact":
 				driverSteps.push({ kind: "command", command: "/compact" });
 				policy = "reset-expected";
 				handoffArmed = true;
 				handoffHeld = false;
+				break;
+			case "branch_switch":
+				if (action.keepUnits !== 0) {
+					throw new TraceCompileError(
+						`channel B drives branch_switch back to the session start only: step ${step} keeps ${action.keepUnits} units, which name no omp session entry`,
+					);
+				}
+				driverSteps.push({ kind: "branch_to_start" });
+				policy = "reset-expected";
+				handoffHeld = false;
+				cutPending = prompts.length === 0 ? undefined : `${promptMarker(prompts.length)}: `;
 				break;
 			case "set_active_tools": {
 				const names = action.names.map(realTool);
@@ -767,9 +828,6 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 				active = names;
 				break;
 			}
-			case "branch_switch":
-			case "remote_compact":
-				throw new TraceCompileError(`channel B does not drive ${action.kind}`);
 		}
 	}
 	const finalRules = rules.map((rule, index) => {
@@ -780,10 +838,7 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 		prompts,
 		toolResults,
 		toolSets,
-		handoff:
-			trace.handoffs[0] === undefined
-				? { kind: "none" }
-				: { kind: "registered", pluginId: trace.handoffs[0].pluginId, body: trace.handoffBody },
+		handoffs: trace.handoffs.map((handoff) => ({ pluginId: handoff.pluginId, body: trace.handoffBody })),
 	};
 	return {
 		spec: {
@@ -791,11 +846,14 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 			api: options.api,
 			extensions: [options.probeEntry],
 			settings: { compaction: { keepRecentTokens: 1 } },
+			compaction: compaction.kind === "provider-native" ? "provider-native" : "local",
 			driverSteps,
 			rules: [...finalRules, { when: { kind: "fallback" }, action: { kind: "emit_text", text: "unplanned" } }],
 		},
 		env: { [TRACE_PLAN_ENV]: JSON.stringify(plan) },
 		plan,
 		expectations,
+		compaction,
+		branchCuts,
 	};
 }
