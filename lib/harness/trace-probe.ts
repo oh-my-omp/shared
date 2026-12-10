@@ -7,16 +7,20 @@ import { createDeltaStream, type Delta } from "../../src/context-delta.ts";
 export const TRACE_PLAN_ENV = "OMOMP_TRACE_PLAN";
 export const TRACE_TOOLS_COMMAND = "trace-tools";
 export const PROBE_SOURCE = "omomp-trace-probe/todo";
-export const PROBE_HANDOFF_SOURCE = "omomp-trace-probe/handoff";
+const PROBE_HANDOFF_PREFIX = "omomp-trace-probe/handoff-";
 
-export type ProbeHandoff = { readonly kind: "none" } | { readonly kind: "registered"; readonly pluginId: string; readonly body: string };
+export type ProbeHandoff = { readonly pluginId: string; readonly body: string };
 
 export type ProbePlan = {
 	readonly prompts: readonly Delta[];
 	readonly toolResults: readonly { readonly toolCallId: string; readonly delta: Delta }[];
 	readonly toolSets: readonly (readonly string[])[];
-	readonly handoff: ProbeHandoff;
+	readonly handoffs: readonly ProbeHandoff[];
 };
+
+export function probeHandoffSource(pluginId: string): string {
+	return `${PROBE_HANDOFF_PREFIX}${pluginId}`;
+}
 
 const DeltaSchema: ZodLikeSchema<Delta> = z.union([
 	z.object({ kind: z.literal("none") }),
@@ -27,10 +31,7 @@ const ProbePlanSchema: ZodLikeSchema<ProbePlan> = z.object({
 	prompts: z.array(DeltaSchema),
 	toolResults: z.array(z.object({ toolCallId: z.string(), delta: DeltaSchema })),
 	toolSets: z.array(z.array(z.string())),
-	handoff: z.union([
-		z.object({ kind: z.literal("none") }),
-		z.object({ kind: z.literal("registered"), pluginId: z.string(), body: z.string() }),
-	]),
+	handoffs: z.array(z.object({ pluginId: z.string(), body: z.string() })),
 });
 
 export function parseProbePlan(text: string | undefined): ProbePlan {
@@ -51,7 +52,8 @@ export default function traceProbe(pi: ExtensionAPI): void {
 		return delta === undefined ? undefined : deltas.atPrompt(ctx, delta);
 	});
 	pi.on("tool_result", (event, ctx) => {
-		const planned = plan.toolResults.find((result) => result.toolCallId === event.toolCallId);
+		const [callId] = event.toolCallId.split("|");
+		const planned = plan.toolResults.find((result) => result.toolCallId === callId);
 		return planned === undefined ? undefined : deltas.afterTools(ctx, planned.delta);
 	});
 	pi.registerCommand(TRACE_TOOLS_COMMAND, {
@@ -62,13 +64,12 @@ export default function traceProbe(pi: ExtensionAPI): void {
 			await applyActiveTools(pi, names);
 		},
 	});
-	const handoff = plan.handoff;
-	if (handoff.kind === "registered") {
+	for (const handoff of plan.handoffs) {
 		registerCompactHandoff(
 			pi,
 			defineStatefulHarnessHandoff<string>({
 				pluginId: handoff.pluginId,
-				captureState: () => PROBE_HANDOFF_SOURCE,
+				captureState: () => probeHandoffSource(handoff.pluginId),
 				renderCompactPromptClaim: (source) => `${source} hands off its state`,
 				renderPostCompactInjection: (source) => ({ source, delivery: "delta-stream", content: handoff.body }),
 			}),

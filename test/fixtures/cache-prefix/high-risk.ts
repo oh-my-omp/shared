@@ -1,71 +1,42 @@
+import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { ChannelBOptions, ProtocolTrace } from "../../../lib/harness/trace-compiler.ts";
+import { type ChannelBOptions, compileItfTrace, type ProtocolTrace } from "../../../lib/harness/trace-compiler.ts";
+import { WIRE_APIS, type WireApi } from "../../../lib/harness/wire-schema.ts";
 
-const b1 = { kind: "text", body: "b1" } as const;
-const b2 = { kind: "text", body: "b2" } as const;
-const none = { kind: "none" } as const;
+export const WITNESSES = [
+	"witnessToolBatchAbortNextPrompt",
+	"witnessMultiDeltaLocalCompactResume",
+	"witnessRemoteCompactResume",
+	"witnessSetActiveToolsMultiTurn",
+	"witnessBranchSwitchResume",
+] as const;
 
-export const HIGH_RISK_TRACES: readonly ProtocolTrace[] = [
-	{
-		name: "tool-batch-abort-next-prompt",
-		handoffs: [],
-		handoffBody: "handoff",
-		expected: [],
-		actions: [
-			{ kind: "prompt", text: "p1", deltas: [{ source: "todo", delta: b1 }] },
-			{ kind: "tool_call", calls: ["t1", "t2"] },
-			{ kind: "tool_result_delta", call: "t1", source: "todo", delta: b2 },
-			{ kind: "abort" },
-			{ kind: "prompt", text: "p2", deltas: [{ source: "todo", delta: b2 }] },
-			{ kind: "tool_call", calls: [] },
-		],
-	},
-	{
-		name: "multi-delta-local-compact-resume",
-		handoffs: [{ pluginId: "pTodo", source: "todo/handoff" }],
-		handoffBody: "handoff",
-		expected: [],
-		actions: [
-			{ kind: "prompt", text: "p1", deltas: [{ source: "todo", delta: b1 }] },
-			{ kind: "tool_call", calls: ["t1", "t2"] },
-			{ kind: "tool_result_delta", call: "t1", source: "todo", delta: b2 },
-			{ kind: "tool_result_delta", call: "t2", source: "todo", delta: none },
-			{ kind: "tool_call", calls: [] },
-			{ kind: "prompt", text: "p2", deltas: [{ source: "todo", delta: b1 }] },
-			{ kind: "tool_call", calls: [] },
-			{ kind: "local_compact" },
-			{ kind: "prompt", text: "p3", deltas: [{ source: "todo", delta: b1 }] },
-			{ kind: "tool_call", calls: ["t1"] },
-			{ kind: "tool_result_delta", call: "t1", source: "todo", delta: b2 },
-			{ kind: "tool_call", calls: [] },
-		],
-	},
-	{
-		name: "set-active-tools-multi-turn",
-		handoffs: [],
-		handoffBody: "handoff",
-		expected: [],
-		actions: [
-			{ kind: "set_active_tools", names: ["read", "todo"] },
-			{ kind: "prompt", text: "p1", deltas: [{ source: "todo", delta: b1 }] },
-			{ kind: "tool_call", calls: [] },
-			{ kind: "prompt", text: "p2", deltas: [{ source: "todo", delta: b1 }] },
-			{ kind: "tool_call", calls: [] },
-			{ kind: "set_active_tools", names: ["read", "todo"] },
-			{ kind: "prompt", text: "p3", deltas: [{ source: "todo", delta: b2 }] },
-			{ kind: "tool_call", calls: ["t1"] },
-			{ kind: "tool_result_delta", call: "t1", source: "todo", delta: b2 },
-			{ kind: "tool_call", calls: [] },
-			{ kind: "set_active_tools", names: ["read", "term", "todo"] },
-			{ kind: "prompt", text: "p4", deltas: [{ source: "todo", delta: b2 }] },
-			{ kind: "tool_call", calls: [] },
-			{ kind: "prompt", text: "p5", deltas: [{ source: "todo", delta: none }] },
-			{ kind: "tool_call", calls: [] },
-		],
-	},
-];
+export type Witness = (typeof WITNESSES)[number];
+
+export type ChannelBRun = { readonly witness: Witness; readonly api: WireApi };
+
+const RESPONSES_ONLY: readonly WireApi[] = ["openai-responses"];
+
+const CHANNEL_B_APIS: Readonly<Record<Witness, readonly WireApi[]>> = {
+	witnessToolBatchAbortNextPrompt: RESPONSES_ONLY,
+	witnessMultiDeltaLocalCompactResume: WIRE_APIS,
+	witnessRemoteCompactResume: RESPONSES_ONLY,
+	witnessSetActiveToolsMultiTurn: WIRE_APIS,
+	witnessBranchSwitchResume: WIRE_APIS,
+};
+
+export const CHANNEL_B_RUNS: readonly ChannelBRun[] = WITNESSES.flatMap((witness) =>
+	CHANNEL_B_APIS[witness].map((api) => ({ witness, api })),
+);
 
 export const CHANNEL_B_OPTIONS: Omit<ChannelBOptions, "id" | "api"> = {
 	probeEntry: path.resolve(import.meta.dir, "..", "..", "..", "lib", "harness", "trace-probe.ts"),
 	toolNames: { read: "read", todo: "bash", term: "grep" },
 };
+
+export async function witnessTrace(witness: Witness): Promise<ProtocolTrace> {
+	const document: unknown = JSON.parse(await readFile(path.join(import.meta.dir, `${witness}.itf.json`), "utf8"));
+	const outcome = compileItfTrace(witness, document);
+	if (outcome.kind !== "compiled") throw new Error(`${witness} was skipped: ${outcome.reason} at state ${outcome.state}`);
+	return outcome.trace;
+}

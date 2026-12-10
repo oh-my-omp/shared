@@ -8,7 +8,8 @@ export type DriverStep =
 	| { readonly kind: "command"; readonly command: string }
 	| { readonly kind: "abort" }
 	| { readonly kind: "prompt_abort"; readonly text: string; readonly afterToolResults: number }
-	| { readonly kind: "await_rule"; readonly rule: number };
+	| { readonly kind: "await_rule"; readonly rule: number }
+	| { readonly kind: "branch_to_start" };
 
 export type TextScope = "system" | "messages" | "last-message" | "any";
 
@@ -52,6 +53,7 @@ type ScenarioBase = {
 	readonly extensions: readonly string[];
 	readonly rules: readonly ScenarioRule[];
 	readonly settings?: Readonly<Record<string, unknown>>;
+	readonly compaction?: "local" | "provider-native";
 	readonly pluginSettings?: PluginSettings;
 	readonly allowedLogs?: readonly RegExp[];
 	readonly stepTimeoutMs?: number;
