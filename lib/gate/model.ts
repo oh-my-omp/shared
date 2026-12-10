@@ -21,6 +21,12 @@ export type HostPackage = { readonly name: string; readonly version: string };
 
 export type ImportSite = { readonly file: string; readonly line: number; readonly specifier: string };
 
+export type ValueKind = "class" | "function" | "value";
+
+export type MemberPlacement = "prototype" | "static";
+
+export type MemberAccess = "method" | "accessor";
+
 export type UpstreamFailure =
 	| { readonly kind: "unbundled-subpath"; readonly site: ImportSite; readonly package: string }
 	| { readonly kind: "undeclared-package"; readonly site: ImportSite; readonly package: string }
@@ -29,7 +35,26 @@ export type UpstreamFailure =
 	| { readonly kind: "missing-export"; readonly site: ImportSite; readonly symbol: string; readonly target: string }
 	| { readonly kind: "type-only-export"; readonly site: ImportSite; readonly symbol: string; readonly target: string }
 	| { readonly kind: "missing-type-export"; readonly site: ImportSite; readonly symbol: string; readonly target: string }
-	| { readonly kind: "partial-host-module"; readonly file: string; readonly line: number; readonly text: string };
+	| { readonly kind: "partial-host-module"; readonly file: string; readonly line: number; readonly text: string }
+	| { readonly kind: "runtime-unloadable"; readonly site: ImportSite; readonly module: string; readonly reason: string }
+	| { readonly kind: "runtime-export-missing"; readonly site: ImportSite; readonly module: string; readonly symbol: string }
+	| {
+			readonly kind: "runtime-export-kind";
+			readonly site: ImportSite;
+			readonly module: string;
+			readonly symbol: string;
+			readonly declared: ValueKind;
+			readonly found: string;
+	  }
+	| {
+			readonly kind: "runtime-member-missing";
+			readonly site: ImportSite;
+			readonly module: string;
+			readonly owner: string;
+			readonly member: string;
+			readonly placement: MemberPlacement;
+			readonly access: MemberAccess;
+	  };
 
 export type HostReach = "import-meta-resolve" | "reflect-get" | "define-property";
 
@@ -148,11 +173,14 @@ export type Summary = {
 		readonly nonProduction: number;
 		readonly tests: number;
 	};
+	readonly hostRuntime: HostRuntimeCount;
 	readonly skipped: readonly Skip[];
 	readonly failures: readonly Failure[];
 	readonly nonProduction: readonly UpstreamFailure[];
 	readonly exemptions: readonly CachePrefixExemption[];
 };
+
+export type HostRuntimeCount = { readonly exports: number; readonly members: number; readonly unlocated: number };
 
 export function stageOf(failure: Failure): Stage {
 	switch (failure.kind) {
@@ -165,6 +193,10 @@ export function stageOf(failure: Failure): Stage {
 			return failure.site.specifier.startsWith(HOST_SCOPE) ? "upstream-exports" : "cross-plugin-exports";
 		case "module-table-unavailable":
 		case "partial-host-module":
+		case "runtime-unloadable":
+		case "runtime-export-missing":
+		case "runtime-export-kind":
+		case "runtime-member-missing":
 			return "upstream-exports";
 		case "entry-missing":
 		case "entry-not-factory":
@@ -232,6 +264,14 @@ export function describeFailure(failure: Failure): string {
 			return `${at(failure.site)}: type '${failure.symbol}' is not exported by ${failure.target}`;
 		case "partial-host-module":
 			return `${failure.file}:${failure.line}: partial-host-module: '${failure.text}' makes every export of a host module optional, so a removed export compiles; guard the load point with Partial<Pick<typeof M, names>> instead`;
+		case "runtime-unloadable":
+			return `${at(failure.site)}: the installed module ${failure.module} does not load: ${failure.reason}`;
+		case "runtime-export-missing":
+			return `${at(failure.site)}: '${failure.symbol}' is declared, and the installed module ${failure.module} has no such export at runtime`;
+		case "runtime-export-kind":
+			return `${at(failure.site)}: '${failure.symbol}' is declared a ${failure.declared}, and the installed module ${failure.module} exports ${failure.found} under that name`;
+		case "runtime-member-missing":
+			return `${failure.site.file}:${failure.site.line}: ${failure.owner}${failure.placement === "static" ? "." : "#"}${failure.member} is a declared ${failure.access}, and the class the installed module ${failure.module} exports has no such ${failure.access}`;
 		case "host-internals-outside-boundary":
 			return `${failure.file}:${failure.line}: host-internals-outside-boundary: '${failure.text}' ${REACH_TEXT[failure.reach]}; move it into a host boundary module (${failure.subject}.ts named after what it reaches, a host-*.ts file, or a module a host-*.test.ts probe imports)`;
 		case "host-internals-unprobed":

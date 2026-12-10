@@ -5,7 +5,7 @@ import path from "node:path";
 import { type Manifest, parseManifest } from "../lib/deps.ts";
 import { type OmpEntries, stageOf, type UpstreamFailure } from "../lib/gate/model.ts";
 import { openTsHost } from "../lib/gate/ts-project.ts";
-import { checkUpstreamExports } from "../lib/gate/upstream.ts";
+import { checkUpstreamExports, type UpstreamOutcome } from "../lib/gate/upstream.ts";
 
 const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "omomp-gate-upstream-")));
 const root = path.join(scratch, "repo");
@@ -252,6 +252,10 @@ function sources(
 	return { production, nonProduction, tests: [] };
 }
 
+function staticOutcome({ failures, nonProduction, ompLoaded }: UpstreamOutcome) {
+	return { failures, nonProduction, ompLoaded };
+}
+
 describe("checkUpstreamExports", () => {
 	test("accepts the bundled root shim, declared wildcard subpaths and type-only imports", async () => {
 		const result = await checkUpstreamExports({
@@ -261,7 +265,7 @@ describe("checkUpstreamExports", () => {
 			sources: sources([PASSING]),
 			host,
 		});
-		expect(result).toEqual({ failures: [], nonProduction: [], ompLoaded: 1 });
+		expect(staticOutcome(result)).toEqual({ failures: [], nonProduction: [], ompLoaded: 1 });
 	});
 
 	test("separates bundled subpaths, undeclared packages and absent symbols, reporting non-production sites apart", async () => {
@@ -347,13 +351,15 @@ describe("checkUpstreamExports", () => {
 		const nodeNextHost = openTsHost(nodeNext);
 		try {
 			expect(
-				await checkUpstreamExports({
-					root: nodeNext,
-					entries: EVERY_SOURCE,
-					manifest: undefined,
-					sources: sources(["index.ts"]),
-					host: nodeNextHost,
-				}),
+				staticOutcome(
+					await checkUpstreamExports({
+						root: nodeNext,
+						entries: EVERY_SOURCE,
+						manifest: undefined,
+						sources: sources(["index.ts"]),
+						host: nodeNextHost,
+					}),
+				),
 			).toEqual({
 				failures: [],
 				nonProduction: [],
@@ -372,7 +378,7 @@ describe("checkUpstreamExports", () => {
 			sources: sources([UNMANIFESTED]),
 			host,
 		});
-		expect(result).toEqual({
+		expect(staticOutcome(result)).toEqual({
 			failures: [
 				{
 					kind: "undeclared-package",
@@ -496,7 +502,7 @@ describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () =>
 			sources: sources([SPLIT_ENTRY, SPLIT_LOADED, SPLIT_STANDALONE]),
 			host: splitHost,
 		});
-		expect(result).toEqual({
+		expect(staticOutcome(result)).toEqual({
 			failures: [
 				{
 					kind: "unbundled-subpath",
@@ -544,7 +550,7 @@ describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () =>
 			sources: sources([SPLIT_TYPED, SPLIT_STANDALONE]),
 			host: splitHost,
 		});
-		expect(result).toEqual({ failures: [], nonProduction: [], ompLoaded: 1 });
+		expect(staticOutcome(result)).toEqual({ failures: [], nonProduction: [], ompLoaded: 1 });
 	});
 
 	test("treats every production source as omp-loaded when the entry's closure imports a computed specifier", async () => {
@@ -555,7 +561,7 @@ describe("checkUpstreamExports on a plugin whose bin runs apart from omp", () =>
 			sources: sources([SPLIT_DYNAMIC, SPLIT_STANDALONE]),
 			host: splitHost,
 		});
-		expect(result).toEqual({
+		expect(staticOutcome(result)).toEqual({
 			failures: [
 				{
 					kind: "unbundled-subpath",

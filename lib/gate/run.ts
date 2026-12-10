@@ -106,6 +106,7 @@ export async function runGate(root: string, manifest: Manifest | undefined): Pro
 			shape,
 			hostPackages,
 			sources: { production: 0, ompLoaded: 0, nonProduction: 0, tests: 0 },
+			hostRuntime: { exports: 0, members: 0, unlocated: 0 },
 			skipped: GATES.map((gate) => ({ gate, reason: shape.reason })),
 			failures: [],
 			nonProduction: [],
@@ -127,6 +128,7 @@ export async function runGate(root: string, manifest: Manifest | undefined): Pro
 				nonProduction: sources.nonProduction.length,
 				tests: sources.tests.length,
 			},
+			hostRuntime: upstream.hostRuntime,
 			skipped: gates.skipped,
 			failures: [...upstream.failures, ...gates.failures],
 			nonProduction: upstream.nonProduction,
@@ -161,6 +163,9 @@ export function renderSummary(summary: Summary): string[] {
 	lines.push(
 		`  sources: ${summary.sources.production} production (${summary.sources.ompLoaded} omp-loaded), ${summary.sources.nonProduction} non-production, ${summary.sources.tests} test files`,
 	);
+	const { exports, members, unlocated } = summary.hostRuntime;
+	const unreflected = unlocated === 0 ? "" : `; ${unlocated} class members have no runtime module and were not reflected`;
+	lines.push(`  host runtime: ${exports} exports and ${members} class members reflected on the installed packages${unreflected}`);
 	for (const skip of summary.skipped) lines.push(`  skipped ${skip.gate}: ${skip.reason}`);
 	for (const failure of summary.nonProduction) lines.push(`  non-production (not gated): ${describeFailure(failure)}`);
 	for (const exemption of summary.exemptions) {
