@@ -222,7 +222,6 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				api: "anthropic-messages",
 				extensions: [USER_PROMPT_INJECT],
 				cwd,
-				settings: { async: { enabled: false } },
 				allowedLogs: [NO_TITLE_MODEL],
 				driverSteps: [{ kind: "prompt", text: "spawn child please" }],
 				rules: [
@@ -239,6 +238,10 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 							calls: [{ id: "call-task", name: "task", args: { agent: "task", task: "inject child marker", solutionSpace: "none" } }],
 						},
 					},
+					{
+						when: { kind: "lastToolResult", tool: "task" },
+						action: { kind: "emit_tool_calls", calls: [{ id: "call-wait", name: "wait", args: {} }] },
+					},
 					{ when: { kind: "fallback" }, action: text("main ok") },
 				],
 			});
@@ -248,7 +251,10 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				child.every((entry) => entry.snapshot.messages[0]?.contentWithoutCacheControlJson.includes("harness inject spawn child please")),
 			).toBe(true);
 			expect(lane(report, "main").some((entry) => matches(injected, entry.snapshot))).toBe(false);
-			expect(report.toolResults.map((result) => [result.toolName, result.isError])).toEqual([["task", false]]);
+			expect(report.toolResults.map((result) => [result.toolName, result.isError])).toEqual([
+				["task", false],
+				["wait", false],
+			]);
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
@@ -270,7 +276,6 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				extensions: [FORK_TASK],
 				cwd,
 				session: "persisted",
-				settings: { async: { enabled: true } },
 				allowedLogs: [NO_TITLE_MODEL],
 				driverSteps: [{ kind: "prompt", text: "fork please" }],
 				rules: [
@@ -317,7 +322,7 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				api: "anthropic-messages",
 				extensions: [FORK_TASK],
 				session: "persisted",
-				settings: { async: { enabled: true }, compaction: { keepRecentTokens: 1 } },
+				settings: { compaction: { keepRecentTokens: 1 } },
 				allowedLogs: [NO_TITLE_MODEL, EXIT_WITH_RUNNING_CHILD],
 				driverSteps: [
 					{ kind: "prompt", text: "start background child" },

@@ -104,6 +104,7 @@ export async function prepareAgentDir(provider: HarnessProvider, spec: ScenarioS
 		startup: { showSplash: false, setupWizard: false },
 		spelling: { autocomplete: "off" },
 		composer: { predictions: false },
+		models: { noSpotlight: true },
 		...spec.settings,
 	};
 	await writeFile(path.join(agentDir, "config.yml"), `${JSON.stringify(config, null, 2)}\n`);
@@ -114,7 +115,7 @@ function childEnv(agentDir: string, extra: Readonly<Record<string, string>>): Re
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
 	for (const key of STRIPPED_ENV) delete env[key];
-	return { ...env, ...extra, PI_CODING_AGENT_DIR: agentDir };
+	return { ...env, ...extra, PI_CODING_AGENT_DIR: agentDir, OMP_DAEMON_DIR: path.join(agentDir, "daemon") };
 }
 
 function decodeChunks(parts: Map<string, string[]>, frame: RpcFrame): RpcFrame | undefined {
@@ -431,7 +432,8 @@ function launcherScript(files: TernRunFiles, cwd: string, agentDir: string, omp:
 		`cd ${shellWord(cwd)} || exit 97`,
 		`unset ${STRIPPED_ENV.join(" ")}`,
 		`PI_CODING_AGENT_DIR=${shellWord(agentDir)}`,
-		"export PI_CODING_AGENT_DIR",
+		`OMP_DAEMON_DIR=${shellWord(path.join(agentDir, "daemon"))}`,
+		"export PI_CODING_AGENT_DIR OMP_DAEMON_DIR",
 		`exec ${[omp, ...args, "--hide-thinking"].map(shellWord).join(" ")}`,
 		"",
 	].join("\n");
