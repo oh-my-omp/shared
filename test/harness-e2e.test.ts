@@ -86,7 +86,7 @@ afterAll(async () => {
 });
 
 describe("fast E2E against real omp --mode rpc", () => {
-	const todoMatrix: readonly WireApi[] = ["anthropic-messages", "openai-completions"];
+	const todoMatrix: readonly WireApi[] = ["anthropic-messages", "openai-completions", "openai-responses"];
 
 	for (const api of todoMatrix) {
 		test(
