@@ -24,9 +24,15 @@ The model-visible behaviour:
 
 ## Host test helpers
 
-Two files for a consumer's tests, copied like any other shared file:
+Three files for a consumer's tests, copied like any other shared file:
 
 - **`host-probe.ts`:** `probeMembers(target, { name: kind })` reads each named member of a host object or module with `Reflect.get`, prototype chain included, and returns the members that are not of the expected kind (`function`, `object`, `string`, `number`, `boolean`, or `present` for anything but `undefined`); `describeProbeGaps(owner, gaps)` renders them. A host probe test (`host-*.test.ts`, see [Gate](#gate)) uses it to fail as soon as the host drops or renames what a boundary module reaches for.
+- **`omp-trace.ts`:** drives a real `omp --mode rpc` against a scripted model, importing only `node:*` and `@oh-my-pi/omptype/zod`.
+  - `startScriptedProvider(script)` serves OpenAI chat completions on `127.0.0.1`, streamed or not: each turn answers with optional thinking (`reasoning_content`), text and tool calls. The script is `{ kind: "by-model", turns }`, a queue of turns per model id, or `{ kind: "dynamic", reply }`, a function of each request. A request the script leaves unanswered gets the text `ok`. Every request is kept in `requests` with its position, model, messages, tools, tool names, raw body and the reply it got; JSON posted to `observeUrl` is kept in `observations`.
+  - `modelsConfig(baseUrl, models)` and `modelsYaml(baseUrl, models)` declare those models under the provider `scripted`. The thinking dialect is declared, so omp sends no thinking probe that would take a scripted turn.
+  - `runOmpRpc(spec)` starts the given `omp` with its own `HOME`, agent directory, daemon directory, session directory, `config.yml` (the given keys over quiet defaults: no skills, no splash, no Spotlight), `models.yml` and agent files, all under one `/tmp` directory it removes afterwards. It sends each step's prompt after the step's `before` hook and waits until the step's `settled` test holds, by default the prompt's `prompt_result`. It returns every RPC frame, chunked frames reassembled, with the outcome (`settled`, `not-ready`, or `unsettled` at a step) and how the process ended.
+  - `wireMessage(message)` reads a wire message's role and text. `prefixViolations(requests)` reports each request in the given order whose tool list or earlier messages differ from the previous request's; pass one model's requests.
+  - The scripted provider stands in for the model and nothing else: rate limits, provider-side state and other wire APIs are outside what a run shows.
 - **`host-stub.ts`:** `stubExtensionApi(members)` and `stubExtensionContext(members)` build a full `ExtensionAPI` or `ExtensionContext` of `@oh-my-pi/pi-coding-agent` from just the members a test gives, with no cast: each given member must match the host's own signature, so a host signature change fails the consumer's type check. Reading a required member the test did not give throws `UnstubbedHostMember` naming it; optional members not given read as `undefined`. The stubs list every host member, so a host release that adds or removes one fails the type check here until the stub follows it.
 
 ## Gate
