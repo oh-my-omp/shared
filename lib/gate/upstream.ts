@@ -31,7 +31,8 @@ import {
 } from "typescript/unstable/ast/is";
 import { DEPENDENCY_SECTIONS, type Manifest } from "../deps.ts";
 import { ompLoadedSources } from "./closure.ts";
-import type { ImportSite, OmpEntries, OmpLoaded, SourceSet, UpstreamFailure } from "./model.ts";
+import { checkHostRuntime, type RuntimeExport, type RuntimeMember, runtimeModuleOf } from "./host-runtime.ts";
+import type { HostRuntimeCount, ImportSite, OmpEntries, OmpLoaded, SourceSet, UpstreamFailure } from "./model.ts";
 import { lineOf, type TsHost, type TsProject } from "./ts-project.ts";
 
 const HOST_SCOPE = "@oh-my-pi/";
@@ -60,7 +61,13 @@ type Site = {
 	readonly members: readonly Access[];
 };
 
-type PickUse = { readonly file: string; readonly specifier: string; readonly family: Family; readonly members: readonly Access[] };
+type PickUse = {
+	readonly file: string;
+	readonly specifier: string;
+	readonly origin: Node;
+	readonly family: Family;
+	readonly members: readonly Access[];
+};
 
 type FileFindings = {
 	readonly sites: Site[];
@@ -82,13 +89,22 @@ type Bundling =
 	| { readonly kind: "module-table"; readonly table: Table; readonly packages: ReadonlySet<string>; readonly piManifest: string }
 	| { readonly kind: "ordinary" };
 
+type Target = { readonly declaration: string; readonly runtime: string };
+
 type Located =
-	| { readonly kind: "found"; readonly target: string }
+	| { readonly kind: "found"; readonly target: Target }
 	| { readonly kind: "unbundled-subpath"; readonly package: string }
 	| { readonly kind: "undeclared-package"; readonly package: string }
 	| { readonly kind: "unresolved"; readonly reason: string };
 
 type Context = { readonly root: string; readonly manifest: Manifest | undefined; readonly ownName: string | undefined };
+
+export type UpstreamOutcome = {
+	readonly failures: UpstreamFailure[];
+	readonly nonProduction: UpstreamFailure[];
+	readonly ompLoaded: number;
+	readonly hostRuntime: HostRuntimeCount;
+};
 
 export async function checkUpstreamExports(input: {
 	readonly root: string;
@@ -96,7 +112,7 @@ export async function checkUpstreamExports(input: {
 	readonly manifest: Manifest | undefined;
 	readonly sources: SourceSet;
 	readonly host: TsHost;
-}): Promise<{ readonly failures: UpstreamFailure[]; readonly nonProduction: UpstreamFailure[]; readonly ompLoaded: number }> {
+}): Promise<UpstreamOutcome> {
 	const { root, manifest, host } = input;
 	const context: Context = { root, manifest, ownName: ownPackageName(root) };
 	const sources: SourceSet = {
@@ -114,11 +130,18 @@ export async function checkUpstreamExports(input: {
 	const standaloneSites = productionSites.filter((site) => !loadedByOmp(loaded, site.file));
 	const failures: UpstreamFailure[] = [...production.partials];
 	const nonProduction: UpstreamFailure[] = [];
-	const targets = new Map<string, string>();
+	const targets = new Map<string, Target>();
 	let moduleTable: Bundling | undefined;
 	if (ompSites.some((site) => site.value && site.family === "host") || other.sites.some((site) => site.value && site.family === "host")) {
 		const table = await loadModuleTable(root);
-		if (!table.ok) return { failures: [{ kind: "module-table-unavailable", reason: table.reason }], nonProduction: [], ompLoaded };
+		if (!table.ok) {
+			return {
+				failures: [{ kind: "module-table-unavailable", reason: table.reason }],
+				nonProduction: [],
+				ompLoaded,
+				hostRuntime: { exports: 0, members: 0, unlocated: 0 },
+			};
+		}
 		moduleTable = { kind: "module-table", table: table.table, packages: bundledPackages(table.table), piManifest: table.piManifest };
 		classifyValueSites(ompSites, moduleTable, context, failures, targets);
 		classifyValueSites(other.sites, moduleTable, context, nonProduction);
@@ -126,17 +149,32 @@ export async function checkUpstreamExports(input: {
 		classifyValueSites(ompSites, { kind: "ordinary" }, context, failures, targets);
 	}
 	classifyValueSites(standaloneSites, { kind: "ordinary" }, context, failures, targets);
-	const pickTargets = new Map<PickUse, string>();
+	const pickTargets = new Map<PickUse, Target>();
 	for (const pick of production.picks) {
 		const bundling = loadedByOmp(loaded, pick.file) && moduleTable !== undefined ? moduleTable : { kind: "ordinary" as const };
 		const located = locate(pick.specifier, pick.family, bundling, context);
 		if (located.kind === "found") pickTargets.set(pick, located.target);
 	}
-	await checkSymbols({ root, project, host, productionSites, targets, picks: pickTargets, failures });
+	const runtimeExports: RuntimeExport[] = [];
+	await checkSymbols({ root, project, host, productionSites, targets, picks: pickTargets, failures, runtimeExports });
+	const runtimeMembers: RuntimeMember[] = [];
+	let unlocated = 0;
+	for (const file of sources.production) {
+		const source = await project.sourceFile(file);
+		if (source === undefined) continue;
+		for (const member of await project.hostClassMembers(source)) {
+			const module = runtimeModuleOf(member.declarationFile, root);
+			if (module === undefined) unlocated++;
+			else runtimeMembers.push({ ...member, file: relativePosix(root, file), module });
+		}
+	}
+	const runtime = await checkHostRuntime({ root, exports: runtimeExports, members: runtimeMembers });
+	failures.push(...runtime.failures);
 	return {
 		failures: failures.sort(compareFailures),
 		nonProduction: nonProduction.sort(compareFailures),
 		ompLoaded,
+		hostRuntime: { ...runtime.count, unlocated },
 	};
 }
 
@@ -180,13 +218,13 @@ function locate(specifier: string, family: Family, bundling: Bundling, context: 
 		const resolved = resolveTarget(importSpecifier, bundling.piManifest, context.root);
 		if (!resolved.ok) return { kind: "unresolved", reason: resolved.reason };
 		if (!existsSync(resolved.path)) return { kind: "unresolved", reason: `${resolved.path} does not exist on disk` };
-		return { kind: "found", target: declarationOf(resolved.path) };
+		return { kind: "found", target: { declaration: declarationOf(resolved.path), runtime: resolved.path } };
 	}
 	if (!declared(context.manifest, packageName)) return { kind: "undeclared-package", package: packageName };
 	const resolved = resolveSpecifier(specifier, path.join(context.root, "package.json"), context.root);
 	if (!resolved.ok) return { kind: "unresolved", reason: resolved.reason };
 	if (!existsSync(resolved.path)) return { kind: "unresolved", reason: `${resolved.path} does not exist on disk` };
-	return { kind: "found", target: declarationOf(resolved.path) };
+	return { kind: "found", target: { declaration: declarationOf(resolved.path), runtime: resolved.path } };
 }
 
 function installedManifest(packageName: string, from: string): z.infer<typeof EXPORTING_MANIFEST> | undefined {
@@ -232,7 +270,7 @@ function classifyValueSites(
 	bundling: Bundling,
 	context: Context,
 	bucket: UpstreamFailure[],
-	targets?: Map<string, string>,
+	targets?: Map<string, Target>,
 ): void {
 	for (const site of sites) {
 		if (!site.value) continue;
@@ -268,32 +306,37 @@ async function checkSymbols(input: {
 	readonly project: TsProject;
 	readonly host: TsHost;
 	readonly productionSites: readonly Site[];
-	readonly targets: ReadonlyMap<string, string>;
-	readonly picks: ReadonlyMap<PickUse, string>;
+	readonly targets: ReadonlyMap<string, Target>;
+	readonly picks: ReadonlyMap<PickUse, Target>;
 	readonly failures: UpstreamFailure[];
+	readonly runtimeExports: RuntimeExport[];
 }): Promise<void> {
-	const files = new Set([...input.targets.values(), ...input.picks.values()]);
+	const files = new Set([...input.targets.values(), ...input.picks.values()].map((target) => target.declaration));
 	const hostProject = files.size === 0 ? undefined : await input.host.open([...files], "host");
-	const checkValues = async (site: ImportSite, target: string, names: readonly Access[]): Promise<void> => {
+	const checkValues = async (site: ImportSite, family: Family, module: Node, target: Target, names: readonly Access[]): Promise<void> => {
 		if (names.length === 0 || hostProject === undefined) return;
-		const exports = await hostProject.exportsOfFile(target);
+		const exports = await hostProject.exportsOfFile(target.declaration);
 		if (exports === undefined) {
-			input.failures.push({ kind: "unresolved-target", site, reason: `TypeScript resolved no module for ${target}` });
+			input.failures.push({ kind: "unresolved-target", site, reason: `TypeScript resolved no module for ${target.declaration}` });
 			return;
 		}
-		const targetText = displayPath(input.root, target);
+		const targetText = displayPath(input.root, target.declaration);
 		for (const access of names) {
 			const at = { ...site, line: access.line };
 			const kind = exports.get(access.name);
 			if (kind === undefined) input.failures.push({ kind: "missing-export", site: at, symbol: access.name, target: targetText });
 			else if (kind === "type") input.failures.push({ kind: "type-only-export", site: at, symbol: access.name, target: targetText });
+			else if (family === "host") {
+				const declaredKind = (await input.project.valueKindAt(module, access.name)) ?? "value";
+				input.runtimeExports.push({ site: at, module: target.runtime, symbol: access.name, kind: declaredKind });
+			}
 		}
 	};
 	for (const site of input.productionSites) {
 		const target = input.targets.get(siteKey(site));
 		if (target !== undefined) {
 			const named = site.valueNames.map((name) => ({ name, line: site.line }));
-			await checkValues(importSite(site), target, firstAccesses([...named, ...site.members]));
+			await checkValues(importSite(site), site.family, site.moduleSpecifier, target, firstAccesses([...named, ...site.members]));
 		}
 		if (site.typeNames.length === 0) continue;
 		const exports = await input.project.exportsAt(site.moduleSpecifier);
@@ -313,7 +356,8 @@ async function checkSymbols(input: {
 	for (const [pick, target] of input.picks) {
 		const [first] = pick.members;
 		if (first === undefined) continue;
-		await checkValues({ file: pick.file, line: first.line, specifier: pick.specifier }, target, firstAccesses(pick.members));
+		const site = { file: pick.file, line: first.line, specifier: pick.specifier };
+		await checkValues(site, pick.family, pick.origin, target, firstAccesses(pick.members));
 	}
 }
 
@@ -396,23 +440,26 @@ async function collectFile(
 		if (resolved?.name !== "Pick" || second === undefined) continue;
 		const origin = await typeofOrigin(project, first);
 		if (origin === undefined) continue;
-		const family = familyOf(origin, context);
+		const family = familyOf(origin.specifier, context);
 		const names = family === undefined ? undefined : await project.stringLiteralsOfType(second);
 		if (family === undefined || names === undefined) continue;
 		const line = lineOf(reference);
-		findings.picks.push({ file, specifier: origin, family, members: names.map((name) => ({ name, line })) });
+		findings.picks.push({ file, specifier: origin.specifier, origin: origin.node, family, members: names.map((name) => ({ name, line })) });
 	}
 }
 
-async function typeofOrigin(project: TsProject, typeNode: Node): Promise<string | undefined> {
+async function typeofOrigin(project: TsProject, typeNode: Node): Promise<{ readonly specifier: string; readonly node: Node } | undefined> {
 	let current = typeNode;
 	while (isParenthesizedTypeNode(current)) current = current.type;
 	if (isImportTypeNode(current) && current.isTypeOf && current.qualifier === undefined) {
 		const argument = current.argument;
-		return isLiteralTypeNode(argument) && isStringLiteral(argument.literal) ? argument.literal.text : undefined;
+		return isLiteralTypeNode(argument) && isStringLiteral(argument.literal)
+			? { specifier: argument.literal.text, node: argument.literal }
+			: undefined;
 	}
 	if (isTypeQueryNode(current) && isIdentifier(current.exprName)) {
-		return (await project.namespaceOrigin(current.exprName))?.specifier;
+		const specifier = (await project.namespaceOrigin(current.exprName))?.specifier;
+		return specifier === undefined ? undefined : { specifier, node: current.exprName };
 	}
 	return undefined;
 }

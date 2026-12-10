@@ -4,6 +4,7 @@ import { type Node, NodeFlags, type SourceFile, SyntaxKind } from "typescript/un
 import {
 	isBindingElement,
 	isClassDeclaration,
+	isElementAccessExpression,
 	isExportDeclaration,
 	isExportSpecifier,
 	isExternalModuleReference,
@@ -15,11 +16,13 @@ import {
 	isImportEqualsDeclaration,
 	isImportSpecifier,
 	isInterfaceDeclaration,
+	isMethodDeclaration,
 	isNamespaceExport,
 	isNamespaceImport,
 	isObjectBindingPattern,
 	isParenthesizedExpression,
 	isPropertyAccessExpression,
+	isSetAccessorDeclaration,
 	isStringLiteral,
 	isTypeAliasDeclaration,
 	isTypeLiteralNode,
@@ -38,6 +41,7 @@ import {
 	type Symbol as TsSymbol,
 	type Type,
 } from "typescript/unstable/async";
+import type { MemberAccess, MemberPlacement, ValueKind } from "./model.ts";
 
 export type ExportKind = "value" | "type";
 
@@ -53,6 +57,16 @@ export type ResolvedSymbol = { readonly name: string; readonly file?: string; re
 export type NamespaceOrigin = { readonly specifier: string; readonly file: string };
 
 export type HostOwner = { readonly kind: "module"; readonly file: string } | { readonly kind: "declaration"; readonly name: string };
+
+export type HostClassMember = {
+	readonly line: number;
+	readonly declarationFile: string;
+	readonly exportName: string;
+	readonly owner: string;
+	readonly member: string;
+	readonly placement: MemberPlacement;
+	readonly access: MemberAccess;
+};
 
 export type TsProject = {
 	sourceFile(file: string): Promise<SourceFile | undefined>;
@@ -73,6 +87,8 @@ export type TsProject = {
 	hostModuleType(typeNode: Node): Promise<boolean>;
 	namespaceOrigin(identifier: Node): Promise<NamespaceOrigin | undefined>;
 	stringLiteralsOfType(typeNode: Node): Promise<readonly string[] | undefined>;
+	valueKindAt(module: Node, name: string): Promise<ValueKind | undefined>;
+	hostClassMembers(source: SourceFile): Promise<readonly HostClassMember[]>;
 };
 
 export type Resolution = "repository" | "host";
@@ -359,6 +375,94 @@ async function holdsArray(checker: Checker, expression: Node): Promise<boolean> 
 	return false;
 }
 
+async function valueKindOf(checker: Checker, symbol: TsSymbol): Promise<ValueKind> {
+	const target = symbol.flags & SymbolFlags.Alias ? await checker.getAliasedSymbol(symbol) : symbol;
+	if (target.flags & SymbolFlags.Class) return "class";
+	if (target.flags & SymbolFlags.Function) return "function";
+	const type = await checker.getTypeOfSymbol(target);
+	if (type === undefined) return "value";
+	if ((await checker.getSignaturesOfType(type, SignatureKind.Construct)).length > 0) return "class";
+	if ((await checker.getSignaturesOfType(type, SignatureKind.Call)).length > 0) return "function";
+	return "value";
+}
+
+function hasModifier(modifiers: readonly Node[] | undefined, kind: SyntaxKind): boolean {
+	return modifiers?.some((modifier) => modifier.kind === kind) === true;
+}
+
+async function reachableClassMember(
+	declaration: Node,
+	exportsOfFile: (file: string) => Promise<ModuleExports | undefined>,
+): Promise<Omit<HostClassMember, "line"> | undefined> {
+	if (!isMethodDeclaration(declaration) && !isGetAccessorDeclaration(declaration) && !isSetAccessorDeclaration(declaration)) {
+		return undefined;
+	}
+	const owner = declaration.parent;
+	if (owner === undefined || !isClassDeclaration(owner) || owner.name === undefined) return undefined;
+	if (hasModifier(declaration.modifiers, SyntaxKind.AbstractKeyword)) return undefined;
+	const named = declaration.name;
+	const member = isIdentifier(named) || isStringLiteral(named) ? named.text : undefined;
+	if (member === undefined) return undefined;
+	const declarationFile = declaration.getSourceFile().fileName;
+	const exportName = hasModifier(owner.modifiers, SyntaxKind.DefaultKeyword) ? "default" : owner.name.text;
+	if ((await exportsOfFile(declarationFile))?.get(exportName) !== "value") return undefined;
+	return {
+		declarationFile,
+		exportName,
+		owner: owner.name.text,
+		member,
+		placement: hasModifier(declaration.modifiers, SyntaxKind.StaticKeyword) ? "static" : "prototype",
+		access: isMethodDeclaration(declaration) ? "method" : "accessor",
+	};
+}
+
+async function hostClassMembers(
+	project: Project,
+	exportsOfFile: (file: string) => Promise<ModuleExports | undefined>,
+	source: SourceFile,
+): Promise<readonly HostClassMember[]> {
+	const checker = project.checker;
+	const names: Node[] = [];
+	const elements: Node[] = [];
+	const visit = (node: Node): void => {
+		if (isPropertyAccessExpression(node)) names.push(node.name);
+		else if (isElementAccessExpression(node) && isStringLiteral(node.argumentExpression)) names.push(node.argumentExpression);
+		else if (isBindingElement(node)) elements.push(node);
+		node.forEachChild(visit);
+	};
+	visit(source);
+	const touched: { readonly node: Node; readonly symbol: TsSymbol }[] = [];
+	const symbols = names.length === 0 ? [] : await checker.getSymbolAtLocation(names);
+	for (const [index, symbol] of symbols.entries()) {
+		const node = names[index];
+		if (symbol !== undefined && node !== undefined) touched.push({ node, symbol });
+	}
+	for (const element of elements) {
+		const symbol = await destructuredProperty(checker, element);
+		if (symbol !== undefined) touched.push({ node: element, symbol });
+	}
+	const members = new Map<string, HostClassMember>();
+	const resolved = new Map<string, Promise<Omit<HostClassMember, "line"> | undefined>>();
+	for (const { node, symbol } of touched) {
+		for (const handle of symbol.declarations) {
+			if (!inHostPackage(handle)) continue;
+			const handleKey = `${handle.path}\u0000${handle.index}`;
+			let pending = resolved.get(handleKey);
+			if (pending === undefined) {
+				pending = handle
+					.resolve(project)
+					.then((declaration) => (declaration === undefined ? undefined : reachableClassMember(declaration, exportsOfFile)));
+				resolved.set(handleKey, pending);
+			}
+			const member = await pending;
+			if (member === undefined) continue;
+			const key = [member.declarationFile, member.exportName, member.placement, member.member].join("\u0000");
+			if (!members.has(key)) members.set(key, { ...member, line: lineOf(node) });
+		}
+	}
+	return [...members.values()];
+}
+
 async function exportsOfModule(project: Project, module: TsSymbol): Promise<ModuleExports> {
 	const result = new Map<string, ExportKind>();
 	for (const symbol of await project.checker.getExportsOfModule(module)) {
@@ -381,12 +485,13 @@ function projectApi(project: Project): TsProject {
 		tables.set(module.id, table);
 		return table;
 	};
+	const exportsOfFile = async (file: string): Promise<ModuleExports | undefined> => {
+		const module = await moduleOf(file);
+		return module === undefined ? undefined : exportsOf(module);
+	};
 	return {
 		sourceFile: (file) => project.program.getSourceFile(file),
-		async exportsOfFile(file) {
-			const module = await moduleOf(file);
-			return module === undefined ? undefined : exportsOf(module);
-		},
+		exportsOfFile,
 		async exportsAt(moduleSpecifier) {
 			const module = await project.checker.getSymbolAtLocation(moduleSpecifier);
 			return module === undefined ? undefined : exportsOf(module);
@@ -424,6 +529,13 @@ function projectApi(project: Project): TsProject {
 		hostModuleType: (typeNode) => hostModuleType(project.checker, typeNode),
 		namespaceOrigin: (identifier) => namespaceOrigin(project, identifier),
 		stringLiteralsOfType: (typeNode) => stringLiteralsOfType(project.checker, typeNode),
+		async valueKindAt(node, name) {
+			const found = await project.checker.getSymbolAtLocation(node);
+			const module = found !== undefined && found.flags & SymbolFlags.Alias ? await project.checker.getAliasedSymbol(found) : found;
+			const symbol = module === undefined ? undefined : await project.checker.getMemberInModuleExports(module, name);
+			return symbol === undefined ? undefined : valueKindOf(project.checker, symbol);
+		},
+		hostClassMembers: (source) => hostClassMembers(project, exportsOfFile, source),
 	};
 }
 
