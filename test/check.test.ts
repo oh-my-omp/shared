@@ -153,6 +153,52 @@ describe("runChecks", () => {
 	});
 });
 
+describe("host-freshness", () => {
+	const listing = "@oh-my-pi/pi-coding-agent\n@oh-my-pi/pi-utils\n";
+
+	test("upgrades the host right after host-freshness finds a package behind npm latest, then runs every later stage on it", async () => {
+		const runner = fake({ "host-freshness": 1 }, listing);
+		const results = await runChecks(options, facts, runner.run);
+		expect(runner.calls.slice(2)).toEqual([
+			"host-freshness: bun /shared/deps.ts freshness /repo",
+			"update: bun /shared/deps.ts host /repo --all",
+			"update: bun update @oh-my-pi/pi-coding-agent @oh-my-pi/pi-utils",
+			"typecheck: bun run typecheck",
+			"gate: bun /shared/deps.ts gate /repo --summary /logs/gate.json",
+			"lint: bun run lint",
+			"test: bun run test",
+			"verify: bun /shared/verify.ts /repo",
+		]);
+		expect(outcomes(results)).toMatchObject({ "host-freshness": "failed", update: "passed" });
+	});
+
+	test("fails without upgrading when npm latest is unreadable", async () => {
+		const runner = fake({ "host-freshness": 3 }, listing);
+		const results = await runChecks(options, facts, runner.run);
+		expect(runner.calls.some((call) => call.startsWith("update:"))).toBe(false);
+		expect(outcomes(results)).toMatchObject({ "host-freshness": "failed", update: "skipped" });
+	});
+
+	test("runs only on a code change or an unknown change set, with a bun.lock, @oh-my-pi dependencies, installed dependencies and no --upgrade-host", async () => {
+		const freshness = async (checkOptions: CheckOptions, checkFacts: RepositoryFacts, failing: Partial<Record<CheckStage, number>> = {}) =>
+			(await runChecks(checkOptions, checkFacts, fake(failing).run)).get("host-freshness");
+		expect(await freshness(options, { ...facts, changes: { kind: "unknown", reason: "shallow" } })).toEqual({ kind: "passed" });
+		expect(
+			await freshness(options, {
+				...facts,
+				changes: { kind: "listed", source: "push", files: ["README.md", "docs/a.ts"], release: false },
+			}),
+		).toEqual({ kind: "skipped", reason: "no code files changed" });
+		expect(await freshness({ ...options, upgradeHost: true }, facts)).toMatchObject({
+			kind: "skipped",
+			reason: expect.stringMatching(/^--upgrade-host/),
+		});
+		expect(await freshness(options, { ...facts, hostDependencies: false })).toMatchObject({ kind: "skipped" });
+		expect(await freshness(options, { ...facts, lockfile: false })).toMatchObject({ kind: "skipped" });
+		expect(await freshness(options, facts, { install: 1 })).toEqual({ kind: "skipped", reason: "the dependencies are not installed" });
+	});
+});
+
 describe("reportCommand", () => {
 	test("passes the issue repository only when issues are reported, the subject when given, and a passing job status when nothing failed", async () => {
 		const results = await runChecks(options, facts, fake().run);

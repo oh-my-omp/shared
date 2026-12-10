@@ -111,6 +111,24 @@ describe("observeRun", () => {
 		);
 	});
 
+	test("signs a host-freshness failure by its sorted finding lines, not by the header naming the root and counts", () => {
+		const log = [
+			"/home/runner/work/omp-x/omp-x/repository: host-freshness failed: 1 of 3 installed @oh-my-pi packages behind npm latest, 1 unreadable (https://registry.npmjs.org)",
+			"  @oh-my-pi/pi-utils 19.4.10 -> 19.4.11",
+			"  @oh-my-pi/omptype: npm latest unreadable: HTTP 503",
+			"upgrade them with: bun update @oh-my-pi/pi-utils",
+		].join("\n");
+		const run = observeRun({
+			steps: steps({ install: "success", "host-freshness": "failure", update: "success" }),
+			jobStatus: "failure",
+			logs: directory({ "host-freshness.log": log }),
+			gateSummary: undefined,
+		});
+		expect(run.kind === "stages-failed" && run.stages.map((failure) => [failure.stage, failure.signature])).toEqual([
+			["host-freshness", ["@oh-my-pi/omptype: npm latest unreadable: HTTP 503", "@oh-my-pi/pi-utils 19.4.10 -> 19.4.11"]],
+		]);
+	});
+
 	test("reports a failure outside the stages as setup when the job failed and no stage did", () => {
 		const run = observeRun({ steps: steps({ deps: "skipped" }), jobStatus: "failure", logs: directory({}), gateSummary: undefined });
 		expect(run).toEqual({ kind: "setup-failed" });
