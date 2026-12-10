@@ -87,11 +87,14 @@ describe("check.ts", () => {
 		const lines = run.stdout.toString().split("\n");
 		expect(run.exitCode).toBe(1);
 		expect(
-			lines.filter((line) => /^omomp-check: \w+: (?:passed|failed|skipped)/.test(line)).map((line) => line.replace(/ \(exit \d+\)$/, "")),
+			lines
+				.filter((line) => /^omomp-check: [\w-]+: (?:passed|failed|skipped)/.test(line))
+				.map((line) => line.replace(/ \(exit \d+\)$/, "")),
 		).toEqual([
 			"omomp-check: deps: passed",
 			"omomp-check: install: skipped: --skip-install: the dependencies are already installed",
-			"omomp-check: update: skipped: no --upgrade-host",
+			"omomp-check: host-freshness: skipped: no bun.lock: this repository does not install with bun",
+			"omomp-check: update: skipped: no --upgrade-host and host-freshness found no @oh-my-pi package behind npm latest",
 			"omomp-check: typecheck: failed",
 			"omomp-check: gate: failed",
 			"omomp-check: lint: skipped: no lint script and no biome.json",

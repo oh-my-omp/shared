@@ -2,14 +2,28 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { HostPackage } from "../gate/model.ts";
+import { FINDING_LINE } from "../host-freshness.ts";
 import { declaredHostPackages, installedHostPackages, lockedHostPackages } from "../host-packages.ts";
 
-export const STAGES = ["deps", "install", "update", "check", "typecheck", "gate", "lint", "test", "verify", "e2e"] as const;
+export const STAGES = [
+	"deps",
+	"install",
+	"host-freshness",
+	"update",
+	"check",
+	"typecheck",
+	"gate",
+	"lint",
+	"test",
+	"verify",
+	"e2e",
+] as const;
 export type Stage = (typeof STAGES)[number];
 
 export const STAGE_COMMANDS: Readonly<Record<Stage, string>> = {
 	deps: "bun deps.ts check",
 	install: "bun install --frozen-lockfile",
+	"host-freshness": "bun deps.ts freshness",
 	update: "bun update <@oh-my-pi packages>",
 	check: "bun run check",
 	typecheck: "bun run typecheck",
@@ -59,6 +73,7 @@ const BUN_DOWNLOAD_ERRORS: readonly (readonly [RegExp, string])[] = [
 const DOWNLOADS_PACKAGES: Readonly<Record<Stage, boolean>> = {
 	deps: false,
 	install: true,
+	"host-freshness": false,
 	update: true,
 	check: false,
 	typecheck: false,
@@ -186,7 +201,15 @@ function stageFailure(stage: Stage, logs: string, gateSummary: GateSummary | und
 	const gateHead = stage === "gate" ? gateSummary?.failures[0]?.message : undefined;
 	const head = gateHead !== undefined ? normalizeHead(gateHead) : log === undefined ? "(no log captured)" : errorHead(log, stage);
 	const diagnostics = (stage === "typecheck" || stage === "check") && log !== undefined ? typeDiagnostics(log) : [];
-	const signature = gateMessages.length > 0 ? gateMessages : diagnostics.length > 0 ? diagnostics : [head];
+	const findings =
+		stage === "host-freshness" && log !== undefined
+			? sortedUnique(
+					logLines(log)
+						.filter((line) => FINDING_LINE.test(line))
+						.map(normalizeHead),
+				)
+			: [];
+	const signature = gateMessages.length > 0 ? gateMessages : diagnostics.length > 0 ? diagnostics : findings.length > 0 ? findings : [head];
 	return { stage, head, signature, excerpt: log === undefined ? "(no log captured)" : excerpt(log) };
 }
 

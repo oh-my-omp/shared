@@ -13,18 +13,21 @@ import {
 } from "./lib/deps.ts";
 import { renderSummary, runGate, summaryJson } from "./lib/gate/run.ts";
 import { installedHostPackages } from "./lib/host-packages.ts";
+import { checkFreshness, DEFAULT_REGISTRY, freshnessExit, lookupLatest, renderFreshness } from "./lib/host-freshness.ts";
 import { productionHostImports } from "./lib/host-imports.ts";
 
 const USAGE = [
 	"usage: bun deps.ts check [repository root]",
 	"       bun deps.ts host [repository root] [--all]",
 	"       bun deps.ts gate [repository root] [--summary <file>]",
+	"       bun deps.ts freshness [repository root]",
 ].join("\n");
 
 type Command =
 	| { readonly kind: "check" }
 	| { readonly kind: "host"; readonly all: boolean }
-	| { readonly kind: "gate"; readonly summary: string | undefined };
+	| { readonly kind: "gate"; readonly summary: string | undefined }
+	| { readonly kind: "freshness" };
 
 function parseCommand(args: readonly string[]): { readonly command: Command; readonly root: string } | undefined {
 	const [name, ...rest] = args;
@@ -47,6 +50,8 @@ function parseCommand(args: readonly string[]): { readonly command: Command; rea
 			return { command: { kind: "host", all }, root };
 		case "gate":
 			return { command: { kind: "gate", summary }, root };
+		case "freshness":
+			return { command: { kind: "freshness" }, root };
 		default:
 			return undefined;
 	}
@@ -135,4 +140,12 @@ switch (command.kind) {
 		break;
 	case "gate":
 		process.exit(await gate(manifest, command.summary));
+		break;
+	case "freshness": {
+		const registry = (process.env.NPM_CONFIG_REGISTRY || DEFAULT_REGISTRY).replace(/\/+$/, "");
+		const installed = installedHostPackages(root);
+		const findings = await checkFreshness(installed, (name) => lookupLatest(registry, name));
+		for (const line of renderFreshness(root, registry, installed.length, findings)) console.log(line);
+		process.exit(freshnessExit(findings));
+	}
 }

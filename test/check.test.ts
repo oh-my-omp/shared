@@ -21,6 +21,8 @@ const options: CheckOptions = {
 
 const facts: RepositoryFacts = {
 	lockfile: true,
+	hostDependencies: true,
+	changes: { kind: "listed", source: "local", files: ["index.ts"], release: false },
 	scripts: new Set(["typecheck", "lint", "test"]),
 	biome: true,
 	sharedDeclaration: true,
@@ -51,6 +53,7 @@ describe("runChecks", () => {
 		expect(runner.calls).toEqual([
 			"deps: bun /shared/deps.ts check /repo",
 			"install: bun install --frozen-lockfile",
+			"host-freshness: bun /shared/deps.ts freshness /repo",
 			"typecheck: bun run typecheck",
 			"gate: bun /shared/deps.ts gate /repo --summary /logs/gate.json",
 			"lint: bun run lint",
@@ -60,6 +63,7 @@ describe("runChecks", () => {
 		expect(outcomes(results)).toEqual({
 			deps: "passed",
 			install: "passed",
+			"host-freshness": "passed",
 			update: "skipped",
 			typecheck: "failed",
 			gate: "failed",
@@ -71,6 +75,7 @@ describe("runChecks", () => {
 		expect(JSON.parse(report.steps)).toEqual({
 			deps: { outcome: "success" },
 			install: { outcome: "success" },
+			"host-freshness": { outcome: "success" },
 			update: { outcome: "skipped" },
 			typecheck: { outcome: "failure" },
 			gate: { outcome: "failure" },
@@ -122,7 +127,15 @@ describe("runChecks", () => {
 	test("checks already installed dependencies with --skip-install, and checks nothing that needs them without a bun.lock", async () => {
 		const installed = fake();
 		await runChecks({ ...options, skipInstall: true }, facts, installed.run);
-		expect(installed.calls.map((call) => call.split(":")[0])).toEqual(["deps", "typecheck", "gate", "lint", "test", "verify"]);
+		expect(installed.calls.map((call) => call.split(":")[0])).toEqual([
+			"deps",
+			"host-freshness",
+			"typecheck",
+			"gate",
+			"lint",
+			"test",
+			"verify",
+		]);
 		const unlocked = fake();
 		const results = await runChecks(options, { ...facts, lockfile: false }, unlocked.run);
 		expect(unlocked.calls.map((call) => call.split(":")[0])).toEqual(["deps", "verify"]);
@@ -131,7 +144,7 @@ describe("runChecks", () => {
 
 	test("falls back to tsc and Biome without scripts, and skips what the repository has nothing to run for", async () => {
 		const bare = fake();
-		const results = await runChecks(options, { lockfile: true, scripts: new Set(), biome: false, sharedDeclaration: false }, bare.run);
+		const results = await runChecks(options, { ...facts, scripts: new Set(), biome: false, sharedDeclaration: false }, bare.run);
 		expect(bare.calls).toContain("typecheck: bun x tsc --noEmit");
 		expect(outcomes(results)).toMatchObject({ lint: "skipped", test: "skipped", verify: "skipped" });
 		const biome = fake();
