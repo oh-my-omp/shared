@@ -46,10 +46,17 @@ Two files for a consumer's tests, copied like any other shared file:
 - **`bun run check`:** `bun run lint` (`biome check .`) and `bun run typecheck` (`tsc --noEmit`); `bun run format` applies Biome's fixes.
 - **`bun run test`:** the fast, deterministic suite: unit tests, the gate fixtures, the harness unit tests and the in-process trace replay. It starts no `omp`.
 - **`bun run verify`:** `bun verify.ts .`.
-- **End-to-end suites:** `test/harness-e2e.test.ts`, `test/harness-exempt-e2e.test.ts`, `test/harness-ui-pty.test.ts` and `test/harness-trace-replay-omp.test.ts` drive a real `omp` and are run by hand only, never by a script or a workflow. They need `omp` on `PATH` and checkouts of `omp-config`, `omp-todo-more`, `omp-subagent-more`, `omp-ask-more` and `omp-actual-terminal` beside this one:
+- **End-to-end suites:** `test/harness-e2e.test.ts`, `test/harness-exempt-e2e.test.ts`, `test/harness-trace-replay-omp.test.ts` and `test/harness-ui-pty.test.ts` drive a real `omp`, the first one on `PATH`, and load plugins from the checkouts of `omp-config`, `omp-todo-more`, `omp-subagent-more`, `omp-ask-more` and `omp-actual-terminal` beside this one. Each `omp` they start gets its own agent directory and its own daemon, with Spotlight off, so a run does not touch the daemon, settings or Stencil login of the machine it runs on.
+- **Daily against the newest host:** the first three need no Tern; the `trace-e2e` job of [`upstream-watch.yml`](#workflows) runs them every day. To run them by hand against the installed host packages, whose `omp` is in `node_modules/.bin`:
 
 ```sh
-bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-ui-pty.test.ts test/harness-trace-replay-omp.test.ts
+PATH="$PWD/node_modules/.bin:$PATH" bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-trace-replay-omp.test.ts
+```
+
+- **By hand only:** `test/harness-ui-pty.test.ts` drives `omp` inside Tern and runs in no workflow:
+
+```sh
+bun test test/harness-ui-pty.test.ts
 ```
 
 ## release.ts
@@ -177,7 +184,7 @@ Dependencies count as installed when `install` passed or `--skip-install` was gi
 No workflow calls another repository's workflow: each is a complete job that checks this repository out and runs its scripts.
 
 - **`omomp-check.yml` (this repository):** runs on pushes to `main`, on pull requests and on `workflow_dispatch`, one run per ref at a time (a newer pull-request run cancels the older one). It checks this repository out twice: `repository` is what `check.ts` checks, and `omomp-shared`, with its own frozen install, runs `check.ts` and `report.ts`, so a broken install or upgrade of the checked copy does not take the checker down with it. It runs `bun omomp-shared/check.ts --root repository --scope shared`; the `workflow_dispatch` inputs `upgrade_host` and `report_issue` add `--upgrade-host` and `--report-issue --issue-repo oh-my-omp/omp-config`, the latter with a token of the `oh-my-omp-shared-sync` app scoped to `omp-config`. This repository opens no issues of its own.
-- **`upstream-watch.yml` (this repository):** runs daily at 18:00 UTC (03:00 GMT+9) and on `workflow_dispatch`. It lists every oh-my-omp repository that is neither archived nor disabled, except `.github` and `omomp-site`, and checks each in its own matrix job (`fail-fast: false`): the job checks the repository out with an app token scoped to it, checks this repository out beside it, installs Rust for `omp-sessions`, and runs `check.ts --upgrade-host --report-issue --subject oh-my-omp/<repository>`. A repository reports into its own issues as scope `repo`; this repository reports into `oh-my-omp/omp-config` as scope `shared`. It is the daily check of every repository against the newest host release.
+- **`upstream-watch.yml` (this repository):** runs daily at 18:00 UTC (03:00 GMT+9) and on `workflow_dispatch`. It lists every oh-my-omp repository that is neither archived nor disabled, except `.github` and `omomp-site`, and checks each in its own matrix job (`fail-fast: false`): the job checks the repository out with an app token scoped to it, checks this repository out beside it, installs Rust for `omp-sessions`, and runs `check.ts --upgrade-host --report-issue --subject oh-my-omp/<repository>`. A repository reports into its own issues as scope `repo`; this repository reports into `oh-my-omp/omp-config` as scope `shared`. It is the daily check of every repository against the newest host release. Its `trace-e2e` job runs this repository's three [end-to-end suites](#tests) that need no Tern against the newest host: it checks this repository out as `shared` and, with an app token, `omp-config`, `omp-todo-more`, `omp-subagent-more` and `omp-ask-more` beside it; installs `shared` from its frozen `bun.lock` (`install`), updates every package `bun deps.ts host . --all` lists (`update`), puts `shared/node_modules/.bin` first on `PATH` and runs the three files (`e2e`), each step teeing its output to `<stage>.log`. A second checkout, `omomp-shared`, with its own frozen install, then runs `report.ts --scope trace-e2e --issue-repo oh-my-omp/omp-config --subject oh-my-omp/shared` with those step outcomes.
 - **`omomp-check.yml` (every other repository):** a complete job of the repository's own: on pushes and pull requests it checks the repository and this repository's `main` out and runs `bun omomp-shared/check.ts --root repository`.
 
 ### Failure reporting
@@ -193,12 +200,4 @@ OMOMP_STEPS='<outcomes>' bun report.ts --root <repository> --logs <dir> --scope 
 - **Fingerprint:** the failing stages with their sorted failures and the versions; the log excerpts do not count. A type error and a gate failure in the same run therefore make one fingerprint, and the issue body carries one section per failing stage.
 - **Versions:** the `@oh-my-pi/*` versions come from the gate summary, else from `node_modules` when install passed and update passed or was skipped, else from `bun.lock`, else from what `package.json` declares.
 - **Issue:** with `--issue-repo` the reporter keeps one open issue per scope in that repository, found by the body marker `<!-- omomp-upstream-check:v1:<scope> -->`. A failure without that issue creates it; the same fingerprint only refreshes the latest-failure time and run link in its body, without a comment; a different fingerprint rewrites the body and adds a comment; a passing run comments with the passing run and closes the issue. Without `--issue-repo` it only prints the summary and writes the step summary.
-- **Manual end-to-end runs:** the `trace-e2e` scope tracks the [end-to-end suites](#tests), which no workflow runs. After a run by hand, report it into `oh-my-omp/omp-config` with a `GH_TOKEN` that can write issues there:
-
-```sh
-logs="$(mktemp -d)"
-if bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-ui-pty.test.ts test/harness-trace-replay-omp.test.ts >"$logs/e2e.log" 2>&1
-then outcome=success; else outcome=failure; fi
-OMOMP_STEPS="{\"e2e\":{\"outcome\":\"$outcome\"}}" bun report.ts --root . --logs "$logs" --scope trace-e2e \
-  --job-status "$outcome" --issue-repo oh-my-omp/omp-config --subject oh-my-omp/shared
-```
+- **End-to-end runs:** the `trace-e2e` scope in `oh-my-omp/omp-config` belongs to the `trace-e2e` job of [`upstream-watch.yml`](#workflows), which reports every daily run of the three [end-to-end suites](#tests) that need no Tern. `test/harness-ui-pty.test.ts` reports nowhere.
