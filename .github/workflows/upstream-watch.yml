@@ -102,7 +102,7 @@ jobs:
           app-id: ${{ secrets.OMOMP_SYNC_APP_ID }}
           private-key: ${{ secrets.OMOMP_SYNC_APP_PRIVATE_KEY }}
           owner: oh-my-omp
-          repositories: omp-config,omp-todo-more,omp-subagent-more,omp-ask-more
+          repositories: omp-config,omp-todo-ng,omp-subagent-ng,omp-ask-ng
 
       - uses: actions/checkout@main
         with:
@@ -123,21 +123,21 @@ jobs:
 
       - uses: actions/checkout@main
         with:
-          repository: oh-my-omp/omp-todo-more
+          repository: oh-my-omp/omp-todo-ng
           token: ${{ steps.app.outputs.token }}
           path: omp-todo-more
           persist-credentials: false
 
       - uses: actions/checkout@main
         with:
-          repository: oh-my-omp/omp-subagent-more
+          repository: oh-my-omp/omp-subagent-ng
           token: ${{ steps.app.outputs.token }}
           path: omp-subagent-more
           persist-credentials: false
 
       - uses: actions/checkout@main
         with:
-          repository: oh-my-omp/omp-ask-more
+          repository: oh-my-omp/omp-ask-ng
           token: ${{ steps.app.outputs.token }}
           path: omp-ask-more
           persist-credentials: false
