@@ -1,10 +1,12 @@
 import path from "node:path";
+import { type ChangeSet, codeChanged, FRESHNESS_EXIT } from "../host-freshness.ts";
 import type { Stage } from "../report/check-run.ts";
 import type { Scope } from "../report/tracking.ts";
 
 export const CHECK_STAGES = [
 	"deps",
 	"install",
+	"host-freshness",
 	"update",
 	"typecheck",
 	"gate",
@@ -21,6 +23,8 @@ export type StageResult =
 
 export type RepositoryFacts = {
 	readonly lockfile: boolean;
+	readonly hostDependencies: boolean;
+	readonly changes: ChangeSet;
 	readonly scripts: ReadonlySet<string>;
 	readonly biome: boolean;
 	readonly sharedDeclaration: boolean;
@@ -76,6 +80,18 @@ async function update(options: CheckOptions, run: Runner): Promise<StageResult> 
 	return attempt(run, "update", { argv: [options.bun, "update", ...packages], cwd: options.root });
 }
 
+async function hostFreshness(options: CheckOptions, facts: RepositoryFacts, prepared: boolean, run: Runner): Promise<StageResult> {
+	if (options.upgradeHost) return skipped("--upgrade-host: the update stage upgrades every @oh-my-pi package");
+	if (!facts.lockfile) return skipped("no bun.lock: this repository does not install with bun");
+	if (!facts.hostDependencies) return skipped("package.json declares no @oh-my-pi dependency");
+	if (!codeChanged(facts.changes)) return skipped("no code files changed");
+	if (!prepared) return skipped("the dependencies are not installed");
+	return attempt(run, "host-freshness", {
+		argv: [options.bun, path.join(options.shared, "deps.ts"), "freshness", options.root],
+		cwd: options.root,
+	});
+}
+
 export async function runChecks(options: CheckOptions, facts: RepositoryFacts, run: Runner): Promise<Results> {
 	const results = new Map<CheckStage, StageResult>();
 	const at = (argv: readonly string[]): Command => ({ argv, cwd: options.root });
@@ -89,7 +105,17 @@ export async function runChecks(options: CheckOptions, facts: RepositoryFacts, r
 	results.set("install", install);
 	const prepared = install.kind === "passed" || options.skipInstall;
 	const unprepared = skipped("the dependencies are not installed");
-	results.set("update", !options.upgradeHost ? skipped("no --upgrade-host") : prepared ? await update(options, run) : unprepared);
+	const freshness = await hostFreshness(options, facts, prepared, run);
+	results.set("host-freshness", freshness);
+	const behind = freshness.kind === "failed" && freshness.exitCode === FRESHNESS_EXIT.behind;
+	results.set(
+		"update",
+		!options.upgradeHost && !behind
+			? skipped("no --upgrade-host and host-freshness found no @oh-my-pi package behind npm latest")
+			: prepared
+				? await update(options, run)
+				: unprepared,
+	);
 	results.set(
 		"typecheck",
 		!prepared

@@ -2,6 +2,8 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statS
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
+import { changeSource, describeChanges, readChangeSet } from "./lib/host-freshness.ts";
+import { declaredHostPackages } from "./lib/host-packages.ts";
 import {
 	CHECK_STAGES,
 	type CheckOptions,
@@ -87,6 +89,8 @@ function readFacts(root: string): RepositoryFacts {
 	} catch {}
 	return {
 		lockfile: existsSync(path.join(root, "bun.lock")),
+		hostDependencies: (declaredHostPackages(root) ?? []).length > 0,
+		changes: readChangeSet(root, changeSource(process.env)),
 		scripts,
 		biome: existsSync(path.join(root, "biome.json")) || existsSync(path.join(root, "biome.jsonc")),
 		sharedDeclaration: existsSync(path.join(root, "omomp-shared.json")),
@@ -139,7 +143,9 @@ const options: CheckOptions = {
 	upgradeHost: cli.upgradeHost,
 	skipInstall: cli.skipInstall,
 };
-const results = await runChecks(options, readFacts(cli.root), (stage, command) => runStage(logs, stage, command));
+const facts = readFacts(cli.root);
+console.log(`omomp-check: changes: ${describeChanges(facts.changes)}`);
+const results = await runChecks(options, facts, (stage, command) => runStage(logs, stage, command));
 for (const stage of CHECK_STAGES) {
 	const result = results.get(stage);
 	if (result !== undefined) console.log(`omomp-check: ${stage}: ${describe(result)}`);
