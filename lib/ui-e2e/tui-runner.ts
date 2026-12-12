@@ -1,45 +1,22 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { UiE2eScenario, UiE2eStep } from "../../src/ui-e2e.ts";
-import type { E2eLogger } from "./logger.ts";
+import { isSessionStart } from "./provider.ts";
 import {
-	buildConfigJson,
-	buildModelsYaml,
-	defaultModelRef,
-	isSessionStart,
-	OBSERVE_ENV,
-	persistOmpLogs,
-	readHostErrorLogs,
-	resolveOmpBinary,
-	resolveScenarioExtensions,
-	startUiE2eProvider,
-} from "./provider.ts";
+	type BackendRunResult,
+	type DrivenRun,
+	hostEnv,
+	type IsolatedRun,
+	runIsolatedScenario,
+	type ScenarioRunOptions,
+} from "./scenario-run.ts";
 import { createVtScreen } from "./vt-screen.ts";
 
-export type TuiRunOptions = {
-	readonly repoRoot: string;
-	readonly sharedRoot: string;
-	readonly ompPath?: string;
-	readonly reportDir: string;
-	readonly logger: E2eLogger;
-};
-
-export type BackendRunResult = {
-	readonly scenarioId: string;
-	readonly backend: "tui" | "tern";
-	readonly status: "passed" | "failed" | "skipped";
-	readonly durationMs: number;
-	readonly error?: string;
-	readonly artifacts: readonly string[];
-};
-
-const OBSERVER_EXT = path.join(import.meta.dir, "observer-ext.ts");
 const DEFAULT_COLS = 140;
 const DEFAULT_ROWS = 45;
-const DEFAULT_TIMEOUT_MS = 30_000;
 const TYPE_ECHO_TIMEOUT_MS = 1_500;
 const EXIT_GRACE_MS = 5_000;
-const STRIPPED_ENV = ["PI_TEST_RUNTIME", "TERN_SOCKET", "TERN_CONTROL", "TERN_PANE_SOCKET", "OMP_AUTH_BROKER_URL"] as const;
+const TERN_ENV = ["TERN_SOCKET", "TERN_CONTROL", "TERN_PANE_SOCKET"] as const;
 
 function encodeKeyCombo(combo: string): string {
 	switch (combo) {
@@ -72,33 +49,6 @@ function encodeKeyCombo(combo: string): string {
 	}
 }
 
-function buildEnv(
-	homeDir: string,
-	agentDir: string,
-	observeUrl: string,
-	extra: Readonly<Record<string, string>> | undefined,
-): Record<string, string> {
-	const env: Record<string, string> = {};
-	for (const [key, value] of Object.entries(process.env)) {
-		if (value !== undefined) env[key] = value;
-	}
-	for (const key of STRIPPED_ENV) delete env[key];
-	env.TERM = "xterm-256color";
-	env.COLORTERM = "truecolor";
-	env.OMOMP_LANG = "en";
-	if (extra !== undefined) {
-		for (const [key, value] of Object.entries(extra)) env[key] = value;
-	}
-	env.HOME = homeDir;
-	env.PI_CODING_AGENT_DIR = agentDir;
-	env.OMP_DAEMON_DIR = path.join(agentDir, "daemon");
-	env.NODE_ENV = "test";
-	env.BUN_ENV = "test";
-	env.OMP_AUTH_ENCRYPT = "0";
-	env[OBSERVE_ENV] = observeUrl;
-	return env;
-}
-
 function describeStep(step: UiE2eStep): string {
 	switch (step.kind) {
 		case "expect-text":
@@ -116,29 +66,15 @@ function describeStep(step: UiE2eStep): string {
 	}
 }
 
-export async function runTuiScenario(scenario: UiE2eScenario, options: TuiRunOptions): Promise<BackendRunResult> {
-	const started = performance.now();
-	const log = options.logger.child(`tui/${scenario.id}`);
-	const timeoutMs = scenario.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+export function runTuiScenario(scenario: UiE2eScenario, options: ScenarioRunOptions): Promise<BackendRunResult> {
+	return runIsolatedScenario("tui", scenario, options, (run) => driveTui(scenario, options, run));
+}
+
+async function driveTui(scenario: UiE2eScenario, options: ScenarioRunOptions, run: IsolatedRun): Promise<DrivenRun> {
+	const { log, provider, timeoutMs } = run;
 	const cols = scenario.cols ?? DEFAULT_COLS;
 	const rows = scenario.rows ?? DEFAULT_ROWS;
 	const appearance = scenario.appearance ?? "dark";
-	const artifacts: string[] = [];
-	const root = await mkdtemp(path.join("/tmp", `omomp-ui-e2e-tui-${scenario.id}-`));
-	const homeDir = path.join(root, "home");
-	const agentDir = path.join(homeDir, ".omp", "agent");
-	const cwd = path.join(root, "work");
-	const provider = startUiE2eProvider(scenario.provider, {
-		onRequest(request, turn) {
-			log.info(
-				`provider req #${request.index} model=${request.model} stream=${request.stream} -> ${turn === undefined ? "unscripted" : `thinking=${turn.thinking ? "yes" : "no"} text=${turn.text ? "yes" : "no"} calls=${turn.calls?.length ?? 0}`}`,
-			);
-		},
-		onObservation(record) {
-			log.info(`observe ${JSON.stringify(record)}`);
-		},
-	});
-	const days = [new Date()];
 	let proc: Bun.Subprocess | undefined;
 	let writeQueue = Promise.resolve();
 	const waiters = new Set<() => void>();
@@ -181,52 +117,22 @@ export async function runTuiScenario(scenario: UiE2eScenario, options: TuiRunOpt
 		return promise;
 	};
 
-	const saveArtifacts = async (snap = vt.snapshot(), html = vt.renderHtml(`${scenario.id} (TUI ${appearance})`)): Promise<void> => {
+	const saveScreen = async (snap = vt.snapshot(), html = vt.renderHtml(`${scenario.id} (TUI ${appearance})`)): Promise<void> => {
 		await mkdir(options.reportDir, { recursive: true });
 		const htmlPath = path.join(options.reportDir, `${scenario.id}.tui.html`);
 		const txtPath = path.join(options.reportDir, `${scenario.id}.tui.annotated.txt`);
 		const rawPath = path.join(options.reportDir, `${scenario.id}.tui.raw.ansi`);
-		const tracePath = path.join(options.reportDir, `${scenario.id}.tui.provider.json`);
 		await writeFile(htmlPath, html);
 		await writeFile(txtPath, `${snap.dumpAnnotated()}\n`);
 		await writeFile(rawPath, snap.rawAnsi);
-		await writeFile(tracePath, `${JSON.stringify({ requests: provider.requests, observations: provider.observations }, null, 2)}\n`);
-		artifacts.push(htmlPath, txtPath, rawPath, tracePath);
-		const ompLog = await persistOmpLogs(homeDir, path.join(options.reportDir, `${scenario.id}.tui.omp.log`));
-		if (ompLog !== undefined) artifacts.push(ompLog);
+		run.artifacts.push(htmlPath, txtPath, rawPath);
 	};
 
 	try {
-		await mkdir(agentDir, { recursive: true });
-		await mkdir(cwd, { recursive: true });
-		await writeFile(path.join(agentDir, "models.yml"), buildModelsYaml(provider.baseUrl, scenario.models ?? []));
-		await writeFile(path.join(agentDir, "config.yml"), buildConfigJson(scenario));
-		if (scenario.pluginSettings !== undefined) {
-			await mkdir(path.join(cwd, ".omp"), { recursive: true });
-			await writeFile(
-				path.join(cwd, ".omp", "plugin-overrides.json"),
-				`${JSON.stringify({ settings: scenario.pluginSettings }, null, 2)}\n`,
-			);
-		}
-		const omp = resolveOmpBinary(options.repoRoot, options.sharedRoot, options.ompPath);
-		const extensions = await resolveScenarioExtensions(options.repoRoot, scenario);
-		const args = [
-			"--no-extensions",
-			...extensions.flatMap((ext) => ["-e", ext]),
-			"-e",
-			OBSERVER_EXT,
-			"--no-session",
-			"--no-title",
-			"--offline",
-			"--model",
-			defaultModelRef(scenario),
-			...(scenario.extraArgs ?? []),
-		];
-		log.info(`spawning omp=${omp} size=${cols}x${rows} appearance=${appearance} extensions=${extensions.length}`);
-
-		proc = Bun.spawn([omp, ...args], {
-			cwd,
-			env: buildEnv(homeDir, agentDir, provider.observeUrl, scenario.env),
+		log.info(`spawning omp=${run.omp} size=${cols}x${rows} appearance=${appearance} extensions=${run.extensionCount}`);
+		proc = Bun.spawn([run.omp, ...run.args], {
+			cwd: run.cwd,
+			env: { ...hostEnv(TERN_ENV), TERM: "xterm-256color", COLORTERM: "truecolor", ...run.env, ...run.locked },
 			terminal: {
 				cols,
 				rows,
@@ -346,42 +252,16 @@ export async function runTuiScenario(scenario: UiE2eScenario, options: TuiRunOpt
 				await proc.exited;
 			}
 		}
-		days.push(new Date());
-		await saveArtifacts(screen, verifiedHtml);
-		const logErrors = await readHostErrorLogs(homeDir, pid, days);
-		if (logErrors.length > 0) {
-			throw new Error(`tui host error logs:\n${logErrors.join("\n")}`);
-		}
-
-		const durationMs = Math.round(performance.now() - started);
-		log.info(`PASSED (${durationMs}ms)`);
-		return {
-			scenarioId: scenario.id,
-			backend: "tui",
-			status: "passed",
-			durationMs,
-			artifacts,
-		};
+		await saveScreen(screen, verifiedHtml);
+		return { pid };
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		await saveArtifacts().catch(() => undefined);
-		const durationMs = Math.round(performance.now() - started);
-		log.error(`FAILED (${durationMs}ms): ${message}`);
-		return {
-			scenarioId: scenario.id,
-			backend: "tui",
-			status: "failed",
-			durationMs,
-			error: message,
-			artifacts,
-		};
+		await saveScreen().catch(() => undefined);
+		throw error;
 	} finally {
 		if (proc !== undefined) {
 			proc.kill("SIGKILL");
 			await proc.exited.catch(() => undefined);
 		}
 		vt.dispose();
-		await provider.stop();
-		await rm(root, { recursive: true, force: true });
 	}
 }

@@ -1,0 +1,6 @@
+{
+	"name": "omp-ui-e2e-replay",
+	"private": true,
+	"type": "module",
+	"omp": { "extensions": ["./index.ts"] }
+}

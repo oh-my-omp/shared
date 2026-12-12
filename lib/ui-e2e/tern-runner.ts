@@ -4,41 +4,25 @@ import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { Rect, TernComputedNode, TernMatchedElement, TernScreen, TernTreeNode, UiE2eScenario, UiE2eStep } from "../../src/ui-e2e.ts";
 import type { E2eLogger } from "./logger.ts";
+import { isSessionStart } from "./provider.ts";
 import {
-	buildConfigJson,
-	buildModelsYaml,
-	defaultModelRef,
-	isSessionStart,
-	OBSERVE_ENV,
-	persistOmpLogs,
-	readHostErrorLogs,
-	resolveOmpBinary,
-	resolveScenarioExtensions,
-	startUiE2eProvider,
-} from "./provider.ts";
-import type { BackendRunResult } from "./tui-runner.ts";
+	type BackendRunResult,
+	HOST_ENV_STRIPPED,
+	type IsolatedRun,
+	runIsolatedScenario,
+	type ScenarioRunOptions,
+} from "./scenario-run.ts";
 
 export type TernUiSession = {
 	readonly control: string;
 	readonly shots: string;
-	runScenario(scenario: UiE2eScenario, options: TernRunOptions): Promise<BackendRunResult>;
+	runScenario(scenario: UiE2eScenario, options: ScenarioRunOptions): Promise<BackendRunResult>;
 	quit(): Promise<void>;
 };
 
-export type TernRunOptions = {
-	readonly repoRoot: string;
-	readonly sharedRoot: string;
-	readonly ompPath?: string;
-	readonly reportDir: string;
-	readonly logger: E2eLogger;
-};
-
-const OBSERVER_EXT = path.join(import.meta.dir, "observer-ext.ts");
 const ISOLATING_ENV = ["TERN_CONFIG_DIR", "TERN_DAEMON_SOCKET"] as const;
-const STRIPPED_ENV = ["PI_TEST_RUNTIME", "PI_CODING_AGENT_DIR", "OMP_AUTH_BROKER_URL"] as const;
 const READY_TIMEOUT_MS = 10_000;
 const QUIT_GRACE_MS = 10_000;
-const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_WIDTH_PX = 1120;
 const DEFAULT_HEIGHT_PX = 760;
 const SHOT_NAME = /^[A-Za-z0-9_.-]+$/;
@@ -136,49 +120,16 @@ function scenarioQuote(text: string): string {
 	return `"${text}"`;
 }
 
-function launcherScript(input: {
-	readonly pidFile: string;
-	readonly cwd: string;
-	readonly homeDir: string;
-	readonly agentDir: string;
-	readonly observeUrl: string;
-	readonly omp: string;
-	readonly args: readonly string[];
-	readonly env: Readonly<Record<string, string>> | undefined;
-}): string {
-	const envLines: string[] = [
-		`HOME=${shellWord(input.homeDir)}`,
-		`PI_CODING_AGENT_DIR=${shellWord(input.agentDir)}`,
-		`OMP_DAEMON_DIR=${shellWord(path.join(input.agentDir, "daemon"))}`,
-		"NODE_ENV=test",
-		"BUN_ENV=test",
-		"OMP_AUTH_ENCRYPT=0",
-		`${OBSERVE_ENV}=${shellWord(input.observeUrl)}`,
-		`OMOMP_LANG=${shellWord(input.env?.OMOMP_LANG ?? "en")}`,
-	];
-	const exportNames = [
-		"HOME",
-		"PI_CODING_AGENT_DIR",
-		"OMP_DAEMON_DIR",
-		"NODE_ENV",
-		"BUN_ENV",
-		"OMP_AUTH_ENCRYPT",
-		OBSERVE_ENV,
-		"OMOMP_LANG",
-	];
-	for (const [key, value] of Object.entries(input.env ?? {})) {
-		if (key === "OMOMP_LANG" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-		envLines.push(`${key}=${shellWord(value)}`);
-		exportNames.push(key);
-	}
+function launcherScript(run: IsolatedRun, pidFile: string): string {
+	const assignments = Object.entries({ ...run.env, ...run.locked });
 	return [
 		"#!/bin/sh",
-		`echo $$ > ${shellWord(input.pidFile)}`,
-		`cd ${shellWord(input.cwd)} || exit 97`,
-		`unset ${STRIPPED_ENV.join(" ")}`,
-		...envLines,
-		`export ${exportNames.join(" ")}`,
-		`exec ${[input.omp, ...input.args].map(shellWord).join(" ")}`,
+		`echo $$ > ${shellWord(pidFile)}`,
+		`cd ${shellWord(run.cwd)} || exit 97`,
+		`unset ${HOST_ENV_STRIPPED.join(" ")}`,
+		...assignments.map(([name, value]) => `${name}=${shellWord(value)}`),
+		`export ${assignments.map(([name]) => name).join(" ")}`,
+		`exec ${[run.omp, ...run.args].map(shellWord).join(" ")}`,
 		"",
 	].join("\n");
 }
@@ -303,253 +254,175 @@ export async function startTernUiSession(logger: E2eLogger, ternPath?: string): 
 	return {
 		control,
 		shots,
-		async runScenario(scenario, options) {
-			const started = performance.now();
-			const log = options.logger.child(`tern/${scenario.id}`);
-			const timeoutMs = scenario.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-			const artifacts: string[] = [];
-			const transcript: string[] = [];
-			let appearance: "dark" | "light" = scenario.appearance ?? "dark";
-			const root = await mkdtemp(path.join("/tmp", `omomp-ui-e2e-tern-${scenario.id}-`));
-			const homeDir = path.join(root, "home");
-			const agentDir = path.join(homeDir, ".omp", "agent");
-			const cwd = path.join(root, "work");
-			const launchFile = path.join(root, "launch.sh");
-			const pidFile = path.join(root, "omp.pid");
-			const exitFile = path.join(root, "omp.exit");
-			const exitTyped = `omp-ui-e2e-${scenario.id}-$((40+2))-done`;
-			const exitShown = `omp-ui-e2e-${scenario.id}-42-done`;
-			const provider = startUiE2eProvider(scenario.provider, {
-				onRequest(request, turn) {
-					log.info(
-						`provider req #${request.index} model=${request.model} stream=${request.stream} -> ${turn === undefined ? "unscripted" : `thinking=${turn.thinking ? "yes" : "no"} text=${turn.text ? "yes" : "no"} calls=${turn.calls?.length ?? 0}`}`,
-					);
-				},
-				onObservation(record) {
-					log.info(`observe ${JSON.stringify(record)}`);
-				},
-			});
-			const days = [new Date()];
-			const loadedCssNames: string[] = [];
+		runScenario(scenario, options) {
+			return runIsolatedScenario("tern", scenario, options, async (run) => {
+				const { log, provider, timeoutMs } = run;
+				const transcript: string[] = [];
+				let appearance: "dark" | "light" = scenario.appearance ?? "dark";
+				const launchFile = path.join(run.root, "launch.sh");
+				const pidFile = path.join(run.root, "omp.pid");
+				const exitFile = path.join(run.root, "omp.exit");
+				const exitTyped = `omp-ui-e2e-${scenario.id}-$((40+2))-done`;
+				const exitShown = `omp-ui-e2e-${scenario.id}-42-done`;
+				const loadedCssNames: string[] = [];
 
-			const copyShotToReport = async (shotName: string, outBase: string): Promise<void> => {
-				await mkdir(options.reportDir, { recursive: true });
-				const png = await takeShot(shotName, transcript);
-				if (existsSync(png)) {
-					const targetPng = path.join(options.reportDir, `${outBase}.png`);
-					await copyFile(png, targetPng);
-					artifacts.push(targetPng);
-				}
-				const layout = png.replace(/\.png$/, ".layout.json");
-				if (existsSync(layout)) {
-					const targetLayout = path.join(options.reportDir, `${outBase}.layout.json`);
-					await copyFile(layout, targetLayout);
-					artifacts.push(targetLayout);
-				}
-			};
-
-			const persistLogs = async (): Promise<void> => {
-				await mkdir(options.reportDir, { recursive: true });
-				const ctlLog = path.join(options.reportDir, `${scenario.id}.tern.ctl.log`);
-				const tracePath = path.join(options.reportDir, `${scenario.id}.tern.provider.json`);
-				await writeFile(ctlLog, `${transcript.join("\n")}\n`);
-				await writeFile(tracePath, `${JSON.stringify({ requests: provider.requests, observations: provider.observations }, null, 2)}\n`);
-				artifacts.push(ctlLog, tracePath);
-				const ompLog = await persistOmpLogs(homeDir, path.join(options.reportDir, `${scenario.id}.tern.omp.log`));
-				if (ompLog !== undefined) artifacts.push(ompLog);
-			};
-
-			try {
-				await mkdir(agentDir, { recursive: true });
-				await mkdir(cwd, { recursive: true });
-				await writeFile(path.join(agentDir, "models.yml"), buildModelsYaml(provider.baseUrl, scenario.models ?? []));
-				await writeFile(path.join(agentDir, "config.yml"), buildConfigJson(scenario));
-				if (scenario.pluginSettings !== undefined) {
-					await mkdir(path.join(cwd, ".omp"), { recursive: true });
-					await writeFile(
-						path.join(cwd, ".omp", "plugin-overrides.json"),
-						`${JSON.stringify({ settings: scenario.pluginSettings }, null, 2)}\n`,
-					);
-				}
-				const omp = resolveOmpBinary(options.repoRoot, options.sharedRoot, options.ompPath);
-				const extensions = await resolveScenarioExtensions(options.repoRoot, scenario);
-				const args = [
-					"--no-extensions",
-					...extensions.flatMap((ext) => ["-e", ext]),
-					"-e",
-					OBSERVER_EXT,
-					"--no-session",
-					"--no-title",
-					"--offline",
-					"--model",
-					defaultModelRef(scenario),
-					...(scenario.extraArgs ?? []),
-				];
-				await writeFile(
-					launchFile,
-					launcherScript({ pidFile, cwd, homeDir, agentDir, observeUrl: provider.observeUrl, omp, args, env: scenario.env }),
-				);
-				log.info(`launching omp=${omp} appearance=${appearance} extensions=${extensions.length}`);
-				await runFile(
-					`${scenario.id}-boot`,
-					[
-						`size ${DEFAULT_WIDTH_PX} ${DEFAULT_HEIGHT_PX} 1`,
-						`appearance ${appearance}`,
-						"ready",
-						`run "sh ${launchFile}; echo $? > ${exitFile}; echo ${exitTyped}"`,
-					],
-					transcript,
-				);
-
-				const ready = await provider.waitForObservation(isSessionStart, timeoutMs);
-				if (!ready) throw new Error(`tern-runner: omp did not emit session_start within ${timeoutMs}ms`);
-				log.info("session ready");
-
-				const runStep = async (step: UiE2eStep, index: number): Promise<void> => {
-					log.info(`step ${index + 1}/${scenario.steps.length}: ${describeStep(step)}`);
-					switch (step.kind) {
-						case "expect-text":
-							await runFile(`${scenario.id}-expect`, [`plugins expect ${scenarioQuote(step.text)}`], transcript);
-							return;
-						case "type":
-							await runFile(`${scenario.id}-type`, [`type ${scenarioQuote(step.text)}`], transcript);
-							return;
-						case "key":
-							await runFile(`${scenario.id}-key`, [`key ${step.combo}`], transcript);
-							return;
-						case "wait":
-							await runFile(`${scenario.id}-wait`, [`wait ${Math.max(0, Math.round(step.ms))}`], transcript);
-							return;
-						case "resize":
-							await runFile(
-								`${scenario.id}-resize`,
-								[`size ${step.widthPx ?? DEFAULT_WIDTH_PX} ${step.heightPx ?? DEFAULT_HEIGHT_PX} 1`],
-								transcript,
-							);
-							return;
-						case "tern-click":
-							await runFile(`${scenario.id}-click`, [`click ${step.selector}`], transcript);
-							return;
-						case "tern-appearance":
-							appearance = step.theme;
-							await runFile(`${scenario.id}-theme`, [`appearance ${step.theme}`], transcript);
-							return;
-						case "tern-css": {
-							const absCss = path.resolve(options.repoRoot, step.file);
-							await runFile(`${scenario.id}-css`, [`css ${step.name} ${absCss}`], transcript);
-							loadedCssNames.push(step.name);
-							return;
-						}
-						case "tern-shot":
-							await copyShotToReport(step.name, `${scenario.id}.${step.name}`);
-							return;
+				const copyShotToReport = async (shotName: string, outBase: string): Promise<void> => {
+					await mkdir(options.reportDir, { recursive: true });
+					const png = await takeShot(shotName, transcript);
+					if (existsSync(png)) {
+						const targetPng = path.join(options.reportDir, `${outBase}.png`);
+						await copyFile(png, targetPng);
+						run.artifacts.push(targetPng);
+					}
+					const layout = png.replace(/\.png$/, ".layout.json");
+					if (existsSync(layout)) {
+						const targetLayout = path.join(options.reportDir, `${outBase}.layout.json`);
+						await copyFile(layout, targetLayout);
+						run.artifacts.push(targetLayout);
 					}
 				};
 
-				for (const [index, step] of scenario.steps.entries()) await runStep(step, index);
+				try {
+					await writeFile(launchFile, launcherScript(run, pidFile));
+					log.info(`launching omp=${run.omp} appearance=${appearance} extensions=${run.extensionCount}`);
+					await runFile(
+						`${scenario.id}-boot`,
+						[
+							`size ${DEFAULT_WIDTH_PX} ${DEFAULT_HEIGHT_PX} 1`,
+							`appearance ${appearance}`,
+							"ready",
+							`run "sh ${launchFile}; echo $? > ${exitFile}; echo ${exitTyped}"`,
+						],
+						transcript,
+					);
 
-				for (const marker of scenario.activationMarkers) {
-					await runFile(`${scenario.id}-activate`, [`plugins expect ${scenarioQuote(marker)}`], transcript);
-				}
+					const ready = await provider.waitForObservation(isSessionStart, timeoutMs);
+					if (!ready) throw new Error(`tern-runner: omp did not emit session_start within ${timeoutMs}ms`);
+					log.info("session ready");
 
-				const screen: TernScreen = {
-					get appearance() {
-						return appearance;
-					},
-					tree: queryTree,
-					dump: queryDump,
-					async findByText(selector, needle): Promise<TernMatchedElement | undefined> {
-						const [nodes, elements] = await Promise.all([queryTree(selector), queryDump(selector)]);
-						const index = nodes.findIndex((node) => node.text.includes(needle));
-						if (index < 0) return undefined;
-						const tree = nodes[index];
-						if (tree === undefined) return undefined;
-						const direct = elements[index];
-						const computed =
-							direct !== undefined && rectsNear(tree.rect, direct.rect)
-								? direct
-								: (elements.find((element) => rectsNear(tree.rect, element.rect)) ?? direct);
-						if (computed === undefined) return undefined;
-						return { tree, computed };
-					},
-					click: (selector) => runFile(`${scenario.id}-assert-click`, [`click ${selector}`], transcript),
-					key: (combo) => runFile(`${scenario.id}-assert-key`, [`key ${combo}`], transcript),
-					type: (text) => runFile(`${scenario.id}-assert-type`, [`type ${scenarioQuote(text)}`], transcript),
-					expectSurface: (text) => runFile(`${scenario.id}-assert-expect`, [`plugins expect ${scenarioQuote(text)}`], transcript),
-					shot: (name) => takeShot(name, transcript),
-				};
+					const runStep = async (step: UiE2eStep, index: number): Promise<void> => {
+						log.info(`step ${index + 1}/${scenario.steps.length}: ${describeStep(step)}`);
+						switch (step.kind) {
+							case "expect-text":
+								await runFile(`${scenario.id}-expect`, [`plugins expect ${scenarioQuote(step.text)}`], transcript);
+								return;
+							case "type":
+								await runFile(`${scenario.id}-type`, [`type ${scenarioQuote(step.text)}`], transcript);
+								return;
+							case "key":
+								await runFile(`${scenario.id}-key`, [`key ${step.combo}`], transcript);
+								return;
+							case "wait":
+								await runFile(`${scenario.id}-wait`, [`wait ${Math.max(0, Math.round(step.ms))}`], transcript);
+								return;
+							case "resize":
+								await runFile(
+									`${scenario.id}-resize`,
+									[`size ${step.widthPx ?? DEFAULT_WIDTH_PX} ${step.heightPx ?? DEFAULT_HEIGHT_PX} 1`],
+									transcript,
+								);
+								return;
+							case "tern-click":
+								await runFile(`${scenario.id}-click`, [`click ${step.selector}`], transcript);
+								return;
+							case "tern-appearance":
+								appearance = step.theme;
+								await runFile(`${scenario.id}-theme`, [`appearance ${step.theme}`], transcript);
+								return;
+							case "tern-css": {
+								const absCss = path.resolve(options.repoRoot, step.file);
+								await runFile(`${scenario.id}-css`, [`css ${step.name} ${absCss}`], transcript);
+								loadedCssNames.push(step.name);
+								return;
+							}
+							case "tern-shot":
+								await copyShotToReport(step.name, `${scenario.id}.${step.name}`);
+								return;
+						}
+					};
 
-				const ctx = {
-					backend: "tern" as const,
-					screen,
-					requests: provider.requests,
-					observations: provider.observations,
-				};
-				await scenario.assertCommon?.(ctx);
-				await scenario.assertTern?.(ctx);
-				log.info("assertions passed");
+					for (const [index, step] of scenario.steps.entries()) await runStep(step, index);
 
-				await copyShotToReport(`${scenario.id}-final`, `${scenario.id}.tern`);
+					for (const marker of scenario.activationMarkers) {
+						await runFile(`${scenario.id}-activate`, [`plugins expect ${scenarioQuote(marker)}`], transcript);
+					}
 
-				await runFile(
-					`${scenario.id}-exit`,
-					["key Escape", "wait 100", 'type "/exit"', "key Enter", `expect "${exitShown}"`],
-					transcript,
-				).catch(() => undefined);
-				const pid = await readNumber(pidFile);
-				const exitCode = await readNumber(exitFile);
-				if (exitCode === undefined && pid !== undefined) {
-					try {
-						process.kill(pid, "SIGKILL");
-					} catch {}
+					const screen: TernScreen = {
+						get appearance() {
+							return appearance;
+						},
+						tree: queryTree,
+						dump: queryDump,
+						async findByText(selector, needle): Promise<TernMatchedElement | undefined> {
+							const [nodes, elements] = await Promise.all([queryTree(selector), queryDump(selector)]);
+							const index = nodes.findIndex((node) => node.text.includes(needle));
+							if (index < 0) return undefined;
+							const tree = nodes[index];
+							if (tree === undefined) return undefined;
+							const direct = elements[index];
+							const computed =
+								direct !== undefined && rectsNear(tree.rect, direct.rect)
+									? direct
+									: (elements.find((element) => rectsNear(tree.rect, element.rect)) ?? direct);
+							if (computed === undefined) return undefined;
+							return { tree, computed };
+						},
+						click: (selector) => runFile(`${scenario.id}-assert-click`, [`click ${selector}`], transcript),
+						key: (combo) => runFile(`${scenario.id}-assert-key`, [`key ${combo}`], transcript),
+						type: (text) => runFile(`${scenario.id}-assert-type`, [`type ${scenarioQuote(text)}`], transcript),
+						expectSurface: (text) => runFile(`${scenario.id}-assert-expect`, [`plugins expect ${scenarioQuote(text)}`], transcript),
+						shot: (name) => takeShot(name, transcript),
+					};
+
+					const ctx = {
+						backend: "tern" as const,
+						screen,
+						requests: provider.requests,
+						observations: provider.observations,
+					};
+					await scenario.assertCommon?.(ctx);
+					await scenario.assertTern?.(ctx);
+					log.info("assertions passed");
+
+					await copyShotToReport(`${scenario.id}-final`, `${scenario.id}.tern`);
+
+					await runFile(
+						`${scenario.id}-exit`,
+						["key Escape", "wait 100", 'type "/exit"', "key Enter", `expect "${exitShown}"`],
+						transcript,
+					).catch(() => undefined);
+					const pid = await readNumber(pidFile);
+					const exitCode = await readNumber(exitFile);
+					if (exitCode === undefined && pid !== undefined) {
+						try {
+							process.kill(pid, "SIGKILL");
+						} catch {}
+					}
+					return { pid };
+				} catch (error) {
+					await copyShotToReport(`${scenario.id}-fail`, `${scenario.id}.tern.fail`).catch(() => undefined);
+					await runFile(
+						`${scenario.id}-cleanup`,
+						["key Escape", "wait 100", 'type "/exit"', "key Enter", `expect "${exitShown}"`],
+						transcript,
+					).catch(() => undefined);
+					const pid = await readNumber(pidFile);
+					if (pid !== undefined) {
+						try {
+							process.kill(pid, "SIGKILL");
+						} catch {}
+					}
+					throw error;
+				} finally {
+					for (const cssName of loadedCssNames) {
+						await runFile(`${scenario.id}-css-unload`, [`css ${cssName}`], transcript).catch(() => undefined);
+					}
+					const ctlLog = path.join(options.reportDir, `${scenario.id}.tern.ctl.log`);
+					await mkdir(options.reportDir, { recursive: true });
+					await writeFile(ctlLog, `${transcript.join("\n")}\n`);
+					run.artifacts.push(ctlLog);
 				}
-				days.push(new Date());
-				await persistLogs();
-				if (pid !== undefined) {
-					const logErrors = await readHostErrorLogs(homeDir, pid, days);
-					if (logErrors.length > 0) throw new Error(`tern host error logs:\n${logErrors.join("\n")}`);
-				}
-				const durationMs = Math.round(performance.now() - started);
-				log.info(`PASSED (${durationMs}ms)`);
-				return {
-					scenarioId: scenario.id,
-					backend: "tern",
-					status: "passed",
-					durationMs,
-					artifacts,
-				};
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				await copyShotToReport(`${scenario.id}-fail`, `${scenario.id}.tern.fail`).catch(() => undefined);
-				await runFile(
-					`${scenario.id}-cleanup`,
-					["key Escape", "wait 100", 'type "/exit"', "key Enter", `expect "${exitShown}"`],
-					transcript,
-				).catch(() => undefined);
-				const pid = await readNumber(pidFile);
-				if (pid !== undefined) {
-					try {
-						process.kill(pid, "SIGKILL");
-					} catch {}
-				}
-				await persistLogs().catch(() => undefined);
-				const durationMs = Math.round(performance.now() - started);
-				log.error(`FAILED (${durationMs}ms): ${message}`);
-				return {
-					scenarioId: scenario.id,
-					backend: "tern",
-					status: "failed",
-					durationMs,
-					error: message,
-					artifacts,
-				};
-			} finally {
-				for (const cssName of loadedCssNames) {
-					await runFile(`${scenario.id}-css-unload`, [`css ${cssName}`], transcript).catch(() => undefined);
-				}
-				await provider.stop();
-				await rm(root, { recursive: true, force: true });
-			}
+			});
 		},
 		async quit() {
 			sessionLog.info("stopping tern serve");
