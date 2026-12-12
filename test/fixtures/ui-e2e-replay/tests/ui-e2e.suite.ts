@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
-import { type CommonVerifyContext, defineUiE2eSuite, type UiE2eFixtureContext } from "../../../../src/ui-e2e.ts";
+import { type CommonVerifyContext, defineUiE2eSuite, type TuiVerifyContext, type UiE2eFixtureContext } from "../../../../src/ui-e2e.ts";
 import { ENV_REPORT_EVENT, REPLAY_CUSTOM_TYPE, REPORTED_ENV } from "../index.ts";
 
 const FIXTURE_BRANCH = "ui-e2e-fixture-branch";
@@ -20,7 +20,11 @@ const LIVE_REPLY = "Live reply on top of the replayed history";
 const PERSIST_PROMPT = "keep this turn on disk";
 const PERSIST_REPLY = "Persisted reply";
 
-const EnvReportSchema = z.object({ event: z.literal(ENV_REPORT_EVENT), env: z.record(z.string(), z.string().nullable()) });
+const EnvReportSchema = z.object({
+	event: z.literal(ENV_REPORT_EVENT),
+	env: z.record(z.string(), z.string().nullable()),
+	terminal: z.record(z.string(), z.string()),
+});
 
 async function run(command: readonly string[], context: UiE2eFixtureContext): Promise<void> {
 	const child = Bun.spawn([...command], { cwd: context.cwd, env: context.env, stdout: "pipe", stderr: "pipe" });
@@ -91,10 +95,14 @@ function fixtureModelsYaml(providerBaseUrl: string): string {
 	return `${JSON.stringify({ providers }, null, 2)}\n`;
 }
 
-function assertIsolatedEnv(ctx: CommonVerifyContext): void {
+function envReport(ctx: CommonVerifyContext): z.infer<typeof EnvReportSchema> {
 	const report = ctx.observations.map((record) => EnvReportSchema.safeParse(record)).find((parsed) => parsed.success)?.data;
 	assert.ok(report !== undefined, `the plugin reported no environment: ${JSON.stringify(ctx.observations)}`);
-	const env = report.env;
+	return report;
+}
+
+function assertIsolatedEnv(ctx: CommonVerifyContext): void {
+	const env = envReport(ctx).env;
 	for (const name of REPORTED_ENV) assert.equal(typeof env[name], "string", `${name} is unset inside omp`);
 	const home = String(env.HOME);
 	assert.match(home, new RegExp(`^/tmp/omomp-ui-e2e-${ctx.backend}-`), `HOME ${home} is not the run's isolated home`);
@@ -110,6 +118,11 @@ function assertIsolatedEnv(ctx: CommonVerifyContext): void {
 	assert.equal(env.UI_E2E_REPLAY_FIXTURE, FIXTURE_ENV_VALUE);
 }
 
+/** Whichever terminal runs `e2e.ts`, `omp` in the TUI backend's PTY sees a plain true-color xterm-256color. */
+function assertPlainTerminal(ctx: TuiVerifyContext): void {
+	assert.deepEqual(envReport(ctx).terminal, { TERM: "xterm-256color", COLORTERM: "truecolor" });
+}
+
 export default defineUiE2eSuite({
 	scenarios: [
 		{
@@ -118,13 +131,6 @@ export default defineUiE2eSuite({
 			model: `scripted/${FIXTURE_MODEL}`,
 			session: { kind: "resume", file: SESSION_FILE },
 			async fixture(context) {
-				await writeFile(path.join(context.cwd, "NOTES.md"), "# Fixture workspace\n");
-				await run(["git", "init", "--quiet", "-b", FIXTURE_BRANCH], context);
-				await run(["git", "add", "NOTES.md"], context);
-				await run(
-					["git", "-c", "user.name=ui-e2e", "-c", "user.email=ui-e2e@example.invalid", "commit", "--quiet", "-m", "fixture"],
-					context,
-				);
 				await writeFile(path.join(context.agentDir, "models.yml"), fixtureModelsYaml(context.providerBaseUrl));
 				const sessionFile = path.join(context.cwd, SESSION_FILE);
 				await writeFile(sessionFile, replaySession(context.cwd));
@@ -157,13 +163,31 @@ export default defineUiE2eSuite({
 					assert.ok(live.body.includes(text), `the live request lacks ${JSON.stringify(text)}`);
 				}
 			},
-			assertTui({ screen }) {
-				assert.ok(screen.findText(FIXTURE_BRANCH).length > 0, `the status line shows no fixture git branch\n${screen.dumpAnnotated()}`);
-			},
+			assertTui: assertPlainTerminal,
 			async assertTern({ screen }) {
 				const note = (await screen.tree()).find((node) => node.text.includes(RENDERED_NOTE));
 				assert.ok(note !== undefined && note.rect[2] > 0 && note.rect[3] > 0, "the replayed custom message is not visible in Tern");
 			},
+		},
+		{
+			id: "fixture-git-branch",
+			covers: [],
+			// Tern shows the checkout itself, outside the plugin tree: only the TUI status line draws omp's own reading.
+			backends: ["tui"],
+			async fixture(context) {
+				await writeFile(path.join(context.cwd, "NOTES.md"), "# Fixture workspace\n");
+				await run(["git", "init", "--quiet", "-b", FIXTURE_BRANCH], context);
+				await run(["git", "add", "NOTES.md"], context);
+				await run(
+					["git", "-c", "user.name=ui-e2e", "-c", "user.email=ui-e2e@example.invalid", "commit", "--quiet", "-m", "fixture"],
+					context,
+				);
+			},
+			provider: { kind: "by-model", turns: {} },
+			// omp reads the checkout only once startup has gone quiet: wait for the branch instead of asserting it at once.
+			steps: [{ kind: "expect-text", text: FIXTURE_BRANCH }],
+			activationMarkers: [FIXTURE_BRANCH],
+			assertTui: assertPlainTerminal,
 		},
 		{
 			id: "fixture-session-persist",
@@ -193,6 +217,7 @@ export default defineUiE2eSuite({
 			],
 			activationMarkers: [PERSIST_REPLY],
 			assertCommon: assertIsolatedEnv,
+			assertTui: assertPlainTerminal,
 		},
 	],
 });

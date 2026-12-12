@@ -16,7 +16,65 @@ const DEFAULT_COLS = 140;
 const DEFAULT_ROWS = 45;
 const TYPE_ECHO_TIMEOUT_MS = 1_500;
 const EXIT_GRACE_MS = 5_000;
-const TERN_ENV = ["TERN_SOCKET", "TERN_CONTROL", "TERN_PANE_SOCKET"] as const;
+/**
+ * Prefixes of the variables a terminal emulator or multiplexer exports into its panes (`TERM_PROGRAM`, `TERN_PANE`,
+ * `KITTY_WINDOW_ID`, `ITERM_SESSION_ID`, `ZELLIJ_SESSION_NAME`, …).
+ */
+const HOST_TERMINAL_PREFIXES = [
+	"TERM_",
+	"TERN_",
+	"KITTY_",
+	"ITERM_",
+	"GHOSTTY_",
+	"WEZTERM_",
+	"ALACRITTY_",
+	"KONSOLE_",
+	"WARP_",
+	"ZELLIJ_",
+	"BYOBU_",
+	"CMUX_",
+	"WMUX_",
+	"HERDR_",
+] as const;
+
+/** The other emulator, multiplexer and SSH markers `omp`'s terminal detection reads. */
+const HOST_TERMINAL_NAMES: readonly string[] = [
+	"TERMINFO",
+	"TERMCAP",
+	"TERMINAL_EMULATOR",
+	"COLORFGBG",
+	"LC_TERMINAL",
+	"LC_TERMINAL_VERSION",
+	"VTE_VERSION",
+	"WT_SESSION",
+	"WT_PROFILE_ID",
+	"VSCODE_PID",
+	"PARADEV_TERMINAL_ID",
+	"SUPERSET_TERMINAL_ID",
+	"PASEO_TERMINAL_ID",
+	"HC_TERMINAL_ID",
+	"TMUX",
+	"TMUX_PANE",
+	"STY",
+	"ZELLIJ",
+	"WMUX",
+	"ORCA_PANE_KEY",
+	"ORCA_WORKTREE_ID",
+	"SSH_CLIENT",
+	"SSH_CONNECTION",
+	"SSH_TTY",
+];
+
+/**
+ * The environment the TUI backend's PTY gives `omp`. The PTY is a local, direct `xterm-256color` with true color that
+ * speaks no TSP, whichever emulator, multiplexer or SSH hop runs `e2e.ts`, so no host terminal marker reaches `omp` (a
+ * host `TERM_PROGRAM=tern` alone switches its Tern-pane rendering on) and `PI_TUI_NATIVE=0` keeps it from sending the
+ * TSP `hello` probe it otherwise sends every terminal.
+ */
+export function tuiPtyEnv(run: Pick<IsolatedRun, "env" | "locked">): Record<string, string> {
+	const host = hostEnv((name) => HOST_TERMINAL_NAMES.includes(name) || HOST_TERMINAL_PREFIXES.some((prefix) => name.startsWith(prefix)));
+	return { ...host, TERM: "xterm-256color", COLORTERM: "truecolor", PI_TUI_NATIVE: "0", ...run.env, ...run.locked };
+}
 
 function encodeKeyCombo(combo: string): string {
 	switch (combo) {
@@ -132,7 +190,7 @@ async function driveTui(scenario: UiE2eScenario, options: ScenarioRunOptions, ru
 		log.info(`spawning omp=${run.omp} size=${cols}x${rows} appearance=${appearance} extensions=${run.extensionCount}`);
 		proc = Bun.spawn([run.omp, ...run.args], {
 			cwd: run.cwd,
-			env: { ...hostEnv(TERN_ENV), TERM: "xterm-256color", COLORTERM: "truecolor", ...run.env, ...run.locked },
+			env: tuiPtyEnv(run),
 			terminal: {
 				cols,
 				rows,
