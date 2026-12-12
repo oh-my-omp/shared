@@ -20,6 +20,7 @@
 		"@oh-my-pi/pi-natives": "latest",
 		"@oh-my-pi/pi-utils": "latest",
 		"@types/bun": "latest",
+		"@xterm/headless": "latest",
 		"typescript": "latest"
 	}
 }

@@ -6,6 +6,7 @@
 		"includes": [
 			"verify.ts",
 			"sync.ts",
+			"e2e.ts",
 			"release.ts",
 			"report.ts",
 			"lib/**/*.ts",
