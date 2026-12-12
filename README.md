@@ -24,7 +24,7 @@ The model-visible behaviour:
 
 ## Host test helpers
 
-Three files for a consumer's tests, copied like any other shared file:
+Four files for a consumer's tests, copied like any other shared file:
 
 - **`host-probe.ts`:** `probeMembers(target, { name: kind })` reads each named member of a host object or module with `Reflect.get`, prototype chain included, and returns the members that are not of the expected kind (`function`, `object`, `string`, `number`, `boolean`, or `present` for anything but `undefined`); `describeProbeGaps(owner, gaps)` renders them. A host probe test (`host-*.test.ts`, see [Gate](#gate)) uses it to fail as soon as the host drops or renames what a boundary module reaches for.
 - **`omp-trace.ts`:** drives a real `omp --mode rpc` against a scripted model, importing only `node:*` and `@oh-my-pi/omptype/zod`.
@@ -34,6 +34,16 @@ Three files for a consumer's tests, copied like any other shared file:
   - `wireMessage(message)` reads a wire message's role and text. `prefixViolations(requests)` reports each request in the given order whose tool list or earlier messages differ from the previous request's; pass one model's requests.
   - The scripted provider stands in for the model and nothing else: rate limits, provider-side state and other wire APIs are outside what a run shows.
 - **`host-stub.ts`:** `stubExtensionApi(members)` and `stubExtensionContext(members)` build a full `ExtensionAPI` or `ExtensionContext` of `@oh-my-pi/pi-coding-agent` from just the members a test gives, with no cast: each given member must match the host's own signature, so a host signature change fails the consumer's type check. Reading a required member the test did not give throws `UnstubbedHostMember` naming it; optional members not given read as `undefined`. The stubs list every host member, so a host release that adds or removes one fails the type check here until the stub follows it.
+- **`ui-e2e.ts`:** zero-dependency declarative SDK (`defineUiE2eSuite`, `tuiStyleKey`, `tuiStylesDiffer`, `ternStyleKey`, `ternStylesDiffer`) for plugin-owned dual-backend UI E2E suites (`tests/ui-e2e.suite.ts` or `test/ui-e2e.suite.ts`), executed locally by `bun e2e.ts`.
+
+## Dual-backend UI E2E (`e2e.ts`)
+
+`bun e2e.ts <repository root> [--backend both|tui|tern] [--gate-only] [--require-tern] [--filter <substr>] [--log-dir <dir>]` (or `bun e2e.ts --all [--workspace <dir>]`) runs local on-demand UI E2E verification without blocking CI:
+
+- **Surface coverage gate (`lib/ui-e2e/surface-gate.ts`):** statically discovers every UI/E2E surface registered in production code (`registerAssistantThinkingRenderer`, `registerMessageRenderer`, `registerTool` with `renderCall`/`renderResult`, `setWidget`, `setStatus`, `ctx.ui.custom`, `registerCommand`, and Tern stylesheets) and verifies each is bound in `tests/ui-e2e.suite.ts` (or `test/ui-e2e.suite.ts`) via `defineUiE2eSuite(...)` across required backends (or carries a reasoned exemption), with non-empty `activationMarkers` and zero orphan bindings.
+- **omp TUI backend (`lib/ui-e2e/tui-runner.ts` + `vt-screen.ts`):** drives real `omp` in a PTY against a scripted multi-model provider with isolated `HOME`, `auth.encrypt: false`, `OMP_AUTH_ENCRYPT=0`, and `NODE_ENV=test` (never touching OS keychain or user config), parsing the full ANSI stream into a styled VT cell grid (`@xterm/headless`).
+- **Tern GUI backend (`lib/ui-e2e/tern-runner.ts`):** drives real `omp` inside headless `tern serve` (normal Tern configuration, explicit `--control`, clean `quit` on teardown, child `omp` isolated from keychain/user home), exposing `tree`, `dump` computed CSS styles and rects, `findByText`, click/key/type, light/dark appearance, `--css` injection and `shot` PNGs.
+- **Live & persisted logs (`lib/ui-e2e/logger.ts`):** streams timestamped gate/spawn/step/provider/stall progress in real time and always writes `run.log`, `<scenario>.<backend>.omp.log`, `<scenario>.<backend>.provider.json`, TUI HTML/annotated/raw ANSI snapshots, Tern `ctl` transcript/PNG/`.layout.json`/`tern-serve.log`, and `<repo>/index.html` into `--log-dir` (default `/tmp/omomp-ui-e2e-logs/<stamp>-<pid>`).
 
 ## Gate
 
