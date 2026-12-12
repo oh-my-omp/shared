@@ -16,6 +16,9 @@ export const REPORTED_ENV = [
 	"UI_E2E_REPLAY_FIXTURE",
 ] as const;
 
+/** The terminal identity names the plugin reports beside `REPORTED_ENV`, with every value `omp` sees. */
+const REPORTED_TERMINAL_ENV = /^(?:TERM|COLORTERM|TERMINFO|(?:TERM|TERN|KITTY)_\w+)$/;
+
 export default function replayFixture(pi: ExtensionAPI): void {
 	pi.registerMessageRenderer(REPLAY_CUSTOM_TYPE, (message) => {
 		const text =
@@ -28,10 +31,11 @@ export default function replayFixture(pi: ExtensionAPI): void {
 		const url = process.env.OMOMP_UI_E2E_OBSERVE_URL;
 		if (url === undefined || url === "") return;
 		const env = Object.fromEntries(REPORTED_ENV.map((name) => [name, process.env[name] ?? null]));
+		const terminal = Object.fromEntries(Object.entries(process.env).filter(([name]) => REPORTED_TERMINAL_ENV.test(name)));
 		void fetch(url, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ event: ENV_REPORT_EVENT, env }),
+			body: JSON.stringify({ event: ENV_REPORT_EVENT, env, terminal }),
 		}).catch(() => undefined);
 	});
 }
