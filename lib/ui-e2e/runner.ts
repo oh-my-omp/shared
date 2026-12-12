@@ -2,9 +2,10 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { UiBackend } from "../../src/ui-e2e.ts";
 import { createE2eLogger, type E2eLogger } from "./logger.ts";
+import type { BackendRunResult } from "./scenario-run.ts";
 import { checkUiE2eGate, describeUiE2eFailure, loadSuiteModule, type UiE2eGateReport } from "./surface-gate.ts";
 import { startTernUiSession, type TernUiSession } from "./tern-runner.ts";
-import { type BackendRunResult, runTuiScenario } from "./tui-runner.ts";
+import { runTuiScenario } from "./tui-runner.ts";
 
 export type RepoE2eOptions = {
 	readonly repoRoot: string;
