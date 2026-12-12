@@ -80,10 +80,11 @@ export function lockedEnv(homeDir: string, agentDir: string, observeUrl: string)
 	};
 }
 
-export function hostEnv(stripped: readonly string[] = []): Record<string, string> {
+/** The host environment without `HOST_ENV_STRIPPED` and without every name `strip` holds for. */
+export function hostEnv(strip: (name: string) => boolean = () => false): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(process.env)) {
-		if (value === undefined || HOST_ENV_STRIPPED.some((name) => name === key) || stripped.includes(key)) continue;
+		if (value === undefined || HOST_ENV_STRIPPED.some((name) => name === key) || strip(key)) continue;
 		env[key] = value;
 	}
 	return env;
