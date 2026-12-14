@@ -60,6 +60,7 @@ jobs:
           repository: oh-my-omp/${{ matrix.repository }}
           token: ${{ steps.app.outputs.token }}
           path: repository
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/checkout@main
