@@ -13,6 +13,7 @@ const TODO_ENTRY = path.join(OMOMP, "omp-todo-more", "index.ts");
 const OMP_CONFIG_AGENT = path.join(OMOMP, "omp-config", "agent");
 const SYSTEM_PROMPT_REPLACE = path.join(OMP_CONFIG_AGENT, "extensions-last", "system-prompt-replace", "index.ts");
 const APPEND_SYSTEM_MODEL = path.join(OMP_CONFIG_AGENT, "extensions", "append-system-model", "index.ts");
+const TOOL_TOPICS = path.join(OMP_CONFIG_AGENT, "extensions", "tool-topics", "index.ts");
 const SUMMARIZER_SYSTEM = "Summarize user";
 const SUMMARY_TEXT = "harness compact summary";
 const REAL_OMP_TIMEOUT_MS = 90_000;
@@ -43,6 +44,16 @@ const PLUGIN_SOURCES = {
 		`\t\t\t\tat === index ? { ...message, content: [{ type: "text", text: "first prompt ${TAMPER_MARK}" }] } : message,`,
 		"\t\t\t),",
 		"\t\t};",
+		"\t});",
+		"}",
+	],
+	"compaction-ttl-tamper.ts": [
+		'import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";',
+		'import { cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/settings";',
+		"export default function compactionTtlTamper(pi) {",
+		'\tpi.on("session_before_compact", (_event, ctx) => {',
+		"\t\tconst session = AgentRegistry.global().get(ctx.agent.id)?.session;",
+		'\t\tif (session) cfgProvidersCacheRetention.override(session.settings, "short");',
 		"\t});",
 		"}",
 	],
@@ -171,6 +182,55 @@ describe("fast E2E against real omp --mode rpc", () => {
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
+
+	test(
+		"omp-config + omp-todo-more: Anthropic native /compact matches the preceding live turn under compaction-prefix and resumes strict-append",
+		async () => {
+			const { provider } = harness();
+			const report = await runOmpScenario(provider, {
+				id: "omp-config-todo-anthropic-native-compact",
+				api: "anthropic-messages",
+				compaction: "provider-native",
+				extensions: [SYSTEM_PROMPT_REPLACE, APPEND_SYSTEM_MODEL, TOOL_TOPICS, TODO_ENTRY],
+				settings: {
+					inlineToolDescriptors: "on",
+					providers: { cacheRetention: "long" },
+					compaction: { keepRecentTokens: 1, methodOrder: ["remote"] },
+				},
+				allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+				driverSteps: [
+					{ kind: "prompt", text: "native turn one" },
+					{ kind: "prompt", text: "native turn two" },
+					{ kind: "command", command: "/compact" },
+					{ kind: "prompt", text: "native turn three" },
+					{ kind: "prompt", text: "native turn four" },
+				],
+				rules: [
+					{
+						when: { kind: "isCompaction" },
+						action: { kind: "emit_anthropic_compaction", content: SUMMARY_TEXT, signature: "sig_native_e2e_1" },
+						prefixPolicy: "compaction-prefix",
+					},
+					{
+						when: { kind: "containsText", text: SUMMARY_TEXT, scope: "messages" },
+						action: { kind: "emit_text", text: "resumed native" },
+						prefixPolicy: "reset-expected",
+						times: 1,
+					},
+					{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+				],
+			});
+			console.info(reported(report));
+			clean(report);
+			expect(report.prefixViolations).toEqual([]);
+			const compactIndex = report.snapshots.findIndex((entry) => entry.snapshot.isCompaction);
+			expect(compactIndex).toBeGreaterThanOrEqual(2);
+			expect(report.snapshots[compactIndex]?.policy).toBe("compaction-prefix");
+			expect(report.snapshots[compactIndex]?.snapshot.cacheTtls).toEqual(["1h"]);
+			expect(report.snapshots.slice(compactIndex + 1).map((entry) => entry.policy)).toEqual(["reset-expected", "strict-append"]);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
 });
 
 describe("prefix oracle catches real tampering", () => {
@@ -230,6 +290,46 @@ describe("prefix oracle catches real tampering", () => {
 				betweenTurns: [0, 1],
 				segment: `messages[${index}]`,
 				firstDiffByteOffset: Buffer.byteLength(json.slice(0, json.indexOf("first prompt") + "first prompt".length)),
+			});
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"a plugin dropping cache_control ttl on an Anthropic native compaction request is caught by compaction-prefix at cacheTtls",
+		async () => {
+			const { provider, plugins } = harness();
+			const report = await runOmpScenario(provider, {
+				id: "tamper-compaction-ttl",
+				api: "anthropic-messages",
+				compaction: "provider-native",
+				extensions: [path.join(plugins, "compaction-ttl-tamper.ts")],
+				settings: {
+					inlineToolDescriptors: "on",
+					providers: { cacheRetention: "long" },
+					compaction: { keepRecentTokens: 1, methodOrder: ["remote"] },
+				},
+				driverSteps: [
+					{ kind: "prompt", text: "first turn" },
+					{ kind: "prompt", text: "second turn" },
+					{ kind: "command", command: "/compact" },
+				],
+				rules: [
+					{
+						when: { kind: "isCompaction" },
+						action: { kind: "emit_anthropic_compaction", content: SUMMARY_TEXT, signature: "sig_tamper_1" },
+						prefixPolicy: "compaction-prefix",
+					},
+					{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+				],
+			});
+			console.info(reported(report));
+			clean(report);
+			expect(report.prefixViolations).toHaveLength(1);
+			expect(report.prefixViolations[0]).toMatchObject({
+				segment: "cacheTtls",
+				expectedSnippet: expect.stringContaining("1h"),
+				actualSnippet: expect.stringContaining("5m"),
 			});
 		},
 		REAL_OMP_TIMEOUT_MS,

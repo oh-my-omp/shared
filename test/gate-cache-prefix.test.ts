@@ -200,6 +200,56 @@ const FILES: Readonly<Record<string, string>> = {
 		'\tpi.on("tool_result", (_event, ctx) => deltas.afterTools(ctx, { kind: "none" }));',
 		"}",
 	].join("\n"),
+	"src/wire-unpaired.ts": [
+		'import type { Agent } from "@oh-my-pi/pi-agent-core";',
+		'import type { AgentSession, ExtensionAPI } from "@oh-my-pi/pi-coding-agent";',
+		'const WIRE_EVENT = "before_provider_request";',
+		'const STREAM_KEY = "streamFn";',
+		"export function hook(pi: ExtensionAPI): void {",
+		'\tpi.on("before_provider_request", () => undefined);',
+		"\tpi.on(WIRE_EVENT, () => undefined);",
+		"\tconst { on } = pi;",
+		'\ton("before_provider_request", () => undefined);',
+		"\t// CACHE-PREFIX-EXEMPT(wire-request): observes outgoing provider payload",
+		'\tpi.on("before_provider_request", () => undefined);',
+		'\tpi.on("before_provider_request", () => undefined); // CACHE-PREFIX-EXEMPT(context-mutation): wrong rule',
+		"}",
+		"export function wrapUnpaired(agent: Agent, picked: Pick<Agent, 'streamFn' | 'state'>, session: AgentSession): void {",
+		"\tconst orig = agent.streamFn;",
+		"\tagent.streamFn = orig;",
+		'\tagent["streamFn"] = orig;',
+		"\tagent[STREAM_KEY] = orig;",
+		'\tReflect.set(agent, "streamFn", orig);',
+		"\tObject.assign(agent, { streamFn: orig });",
+		"\t// CACHE-PREFIX-EXEMPT(wire-request): marked but still missing buildSideRequestContext pairing",
+		"\tpicked.streamFn = orig;",
+		"\tsession.convertMessagesToLlm = session.convertMessagesToLlm;",
+		"}",
+		"export function unrelatedWire(box: { streamFn: () => void }): void {",
+		"\tbox.streamFn = () => {};",
+		"}",
+	].join("\n"),
+	"src/wire-paired.ts": [
+		'import type { Agent } from "@oh-my-pi/pi-agent-core";',
+		'import type { AgentSession } from "@oh-my-pi/pi-coding-agent";',
+		"export function wrapPaired(session: AgentSession, agent: Agent): void {",
+		"\tconst origStream = agent.streamFn;",
+		"\tconst origSide = agent.buildSideRequestContext;",
+		"\tconst origConvert = session.convertMessagesToLlm;",
+		"\t// CACHE-PREFIX-EXEMPT(wire-request): aligns live stream and side compaction requests",
+		"\tagent.streamFn = origStream;",
+		"\t// CACHE-PREFIX-EXEMPT(wire-request): aligns live stream and side compaction requests",
+		"\tagent.buildSideRequestContext = origSide;",
+		"\t// CACHE-PREFIX-EXEMPT(wire-request): aligns live stream and side compaction requests",
+		"\tsession.convertMessagesToLlm = origConvert;",
+		"}",
+	].join("\n"),
+	"src/wire-side-unmarked.ts": [
+		'import type { Agent } from "@oh-my-pi/pi-agent-core";',
+		"export function wrapSideOnly(agent: Agent): void {",
+		"\tagent.buildSideRequestContext = agent.buildSideRequestContext;",
+		"}",
+	].join("\n"),
 	"test/fixture.test.ts": [
 		'import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";',
 		"export async function probe(pi: ExtensionAPI): Promise<void> {",
@@ -220,6 +270,8 @@ const CACHE_PREFIX_KINDS: Readonly<Record<string, true>> = {
 	"dynamic-system-prompt": true,
 	"direct-set-system-prompt": true,
 	"unexempted-context-hook": true,
+	"unexempted-wire-request-override": true,
+	"unpaired-stream-override": true,
 	"raw-sourced-system-reminder": true,
 	"dynamic-delta-source": true,
 	"duplicate-delta-source": true,
@@ -305,6 +357,35 @@ describe("context-hook-audit gate", () => {
 	});
 });
 
+describe("wire-request-audit gate", () => {
+	test("fails every unmarked before_provider_request hook and host streamFn/buildSideRequestContext/convertMessagesToLlm write including element access, Reflect.set, Object.assign and Pick", () => {
+		expect(sites("unexempted-wire-request-override")).toEqual([
+			at("src/wire-side-unmarked.ts", "agent.buildSideRequestContext ="),
+			at("src/wire-unpaired.ts", 'pi.on("before_provider_request", () => undefined);'),
+			at("src/wire-unpaired.ts", "pi.on(WIRE_EVENT"),
+			at("src/wire-unpaired.ts", '\ton("before_provider_request"'),
+			at("src/wire-unpaired.ts", "wrong rule"),
+			at("src/wire-unpaired.ts", "agent.streamFn = orig"),
+			at("src/wire-unpaired.ts", 'agent["streamFn"] = orig'),
+			at("src/wire-unpaired.ts", "agent[STREAM_KEY] = orig"),
+			at("src/wire-unpaired.ts", 'Reflect.set(agent, "streamFn"'),
+			at("src/wire-unpaired.ts", "Object.assign(agent, { streamFn: orig })"),
+			at("src/wire-unpaired.ts", "session.convertMessagesToLlm ="),
+		]);
+	});
+
+	test("fails every Agent.streamFn override without a paired Agent.buildSideRequestContext override in the same file, even when marked, and passes a paired module", () => {
+		expect(sites("unpaired-stream-override")).toEqual([
+			at("src/wire-unpaired.ts", "agent.streamFn = orig"),
+			at("src/wire-unpaired.ts", 'agent["streamFn"] = orig'),
+			at("src/wire-unpaired.ts", "agent[STREAM_KEY] = orig"),
+			at("src/wire-unpaired.ts", 'Reflect.set(agent, "streamFn"'),
+			at("src/wire-unpaired.ts", "Object.assign(agent, { streamFn: orig })"),
+			at("src/wire-unpaired.ts", "picked.streamFn = orig"),
+		]);
+	});
+});
+
 describe("delta-channel-discipline gate", () => {
 	test("fails hand-written sourced reminder envelopes outside the delta home, in string and template parts", () => {
 		expect(sites("raw-sourced-system-reminder")).toEqual([
@@ -384,6 +465,36 @@ describe("cache-prefix summary", () => {
 				file: "src/prompt.ts",
 				line: Number(at("src/prompt.ts", '["marked"]').split(":")[1]),
 				reason: "replica prompt restored verbatim",
+			},
+			{
+				rule: "wire-request",
+				file: "src/wire-paired.ts",
+				line: Number(at("src/wire-paired.ts", "agent.streamFn = origStream").split(":")[1]),
+				reason: "aligns live stream and side compaction requests",
+			},
+			{
+				rule: "wire-request",
+				file: "src/wire-paired.ts",
+				line: Number(at("src/wire-paired.ts", "agent.buildSideRequestContext = origSide").split(":")[1]),
+				reason: "aligns live stream and side compaction requests",
+			},
+			{
+				rule: "wire-request",
+				file: "src/wire-paired.ts",
+				line: Number(at("src/wire-paired.ts", "session.convertMessagesToLlm = origConvert").split(":")[1]),
+				reason: "aligns live stream and side compaction requests",
+			},
+			{
+				rule: "wire-request",
+				file: "src/wire-unpaired.ts",
+				line: Number(at("src/wire-unpaired.ts", "observes outgoing provider payload").split(":")[1]) + 1,
+				reason: "observes outgoing provider payload",
+			},
+			{
+				rule: "wire-request",
+				file: "src/wire-unpaired.ts",
+				line: Number(at("src/wire-unpaired.ts", "picked.streamFn = orig").split(":")[1]),
+				reason: "marked but still missing buildSideRequestContext pairing",
 			},
 		]);
 	});

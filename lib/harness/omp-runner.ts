@@ -82,6 +82,8 @@ type Channel = {
 };
 
 function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provider-native"): string {
+	const anthropicNative = compaction === "provider-native" && api === "anthropic-messages";
+	const responsesNative = compaction === "provider-native" && api === "openai-responses";
 	return `${JSON.stringify(
 		{
 			providers: {
@@ -94,12 +96,30 @@ function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provid
 						{
 							id: HARNESS_MODEL_ID,
 							name: "Harness Scenario Model",
-							reasoning: false,
+							reasoning: anthropicNative,
 							input: ["text"],
 							contextWindow: 200_000,
 							maxTokens: 8_192,
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							...(compaction === "provider-native" ? { remoteCompaction: { v2StreamingEnabled: true } } : {}),
+							...(anthropicNative
+								? {
+										thinking: {
+											mode: "anthropic-adaptive",
+											efforts: ["low", "medium", "high", "xhigh"],
+											supportsDisplay: true,
+										},
+										compat: {
+											supportsServerCompaction: true,
+											supportsMidConversationToolChanges: true,
+											supportsPerMessageEffort: true,
+											supportsOutputEffort: true,
+											supportsLongCacheRetention: true,
+											supportsMidConversationSystem: true,
+										},
+										remoteCompaction: { api: "anthropic-messages", enabled: true },
+									}
+								: {}),
+							...(responsesNative ? { remoteCompaction: { v2StreamingEnabled: true } } : {}),
 						},
 					],
 				},
@@ -112,7 +132,9 @@ function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provid
 
 export async function prepareAgentDir(provider: HarnessProvider, spec: ScenarioSpec): Promise<string> {
 	const agentDir = await mkdtemp(path.join(TEMP_ROOT, `omomp-harness-${spec.id}-`));
-	await writeFile(path.join(agentDir, "models.yml"), modelsYaml(provider.baseUrl(spec.id, spec.api), spec.api, spec.compaction ?? "local"));
+	const compactionMode = spec.compaction ?? "local";
+	await writeFile(path.join(agentDir, "models.yml"), modelsYaml(provider.baseUrl(spec.id, spec.api), spec.api, compactionMode));
+	const specCompaction = isRecord(spec.settings?.compaction) ? spec.settings.compaction : {};
 	const config = {
 		skills: { enabled: false },
 		startup: { showSplash: false, setupWizard: false },
@@ -120,6 +142,9 @@ export async function prepareAgentDir(provider: HarnessProvider, spec: ScenarioS
 		composer: { predictions: false },
 		models: { noSpotlight: true },
 		...spec.settings,
+		...(compactionMode === "provider-native" && spec.api === "anthropic-messages"
+			? { compaction: { methodOrder: ["remote"], ...specCompaction } }
+			: {}),
 	};
 	await writeFile(path.join(agentDir, "config.yml"), `${JSON.stringify(config, null, 2)}\n`);
 	return agentDir;

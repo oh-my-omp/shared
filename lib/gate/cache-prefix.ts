@@ -1,16 +1,21 @@
 import path from "node:path";
-import type { CallExpression, Node, SourceFile } from "typescript/unstable/ast";
+import { type BinaryExpression, type CallExpression, type Node, type SourceFile, SyntaxKind } from "typescript/unstable/ast";
 import {
 	isArrowFunction,
+	isBinaryExpression,
 	isBlock,
 	isCallExpression,
+	isElementAccessExpression,
 	isFunctionExpression,
 	isFunctionLikeDeclaration,
 	isIdentifier,
 	isNoSubstitutionTemplateLiteral,
+	isObjectLiteralExpression,
 	isParenthesizedExpression,
 	isPropertyAccessExpression,
+	isPropertyAssignment,
 	isReturnStatement,
+	isShorthandPropertyAssignment,
 	isStringLiteral,
 	isTemplateHead,
 	isTemplateMiddle,
@@ -29,6 +34,8 @@ type CachePrefixFailure = Extract<
 			| "dynamic-system-prompt"
 			| "direct-set-system-prompt"
 			| "unexempted-context-hook"
+			| "unexempted-wire-request-override"
+			| "unpaired-stream-override"
 			| "raw-sourced-system-reminder"
 			| "dynamic-delta-source"
 			| "duplicate-delta-source"
@@ -55,6 +62,7 @@ const SOURCED_REMINDER = /<system-reminder\b[^>]*\bsource\s*=/;
 const MARKERS: Readonly<Record<CachePrefixRule, RegExp>> = {
 	"system-prompt": /^CACHE-PREFIX-EXEMPT\(system-prompt\):\s*(\S.*)$/,
 	"context-mutation": /^CACHE-PREFIX-EXEMPT\(context-mutation\):\s*(\S.*)$/,
+	"wire-request": /^CACHE-PREFIX-EXEMPT\(wire-request\):\s*(\S.*)$/,
 };
 
 const WATCHED_METHODS: Readonly<Record<string, true>> = {
@@ -64,7 +72,11 @@ const WATCHED_METHODS: Readonly<Record<string, true>> = {
 	on: true,
 	createDeltaStream: true,
 	afterTools: true,
+	set: true,
+	assign: true,
 };
+
+type WireMember = "streamFn" | "buildSideRequestContext" | "convertMessagesToLlm";
 
 const ACTIVE_TOOLS_HOME = /^(?:src|(?:.*\/)?omomp-shared)\/active-tools\.ts$/;
 const DELTA_HOME = /^(?:src|(?:.*\/)?omomp-shared)\/context-delta\.ts$/;
@@ -158,7 +170,112 @@ function watched(callee: Node): boolean {
 	return isPropertyAccessExpression(callee) && WATCHED_METHODS[callee.name.text] === true;
 }
 
-type FileState = { firstAfterTools: Node | undefined; turnStartedHook: boolean };
+type FileState = {
+	firstAfterTools: Node | undefined;
+	turnStartedHook: boolean;
+	streamAssignments: Node[];
+	hasSideContextAssignment: boolean;
+};
+
+function asWireMember(name: string | undefined): WireMember | undefined {
+	if (name === "streamFn" || name === "buildSideRequestContext" || name === "convertMessagesToLlm") return name;
+	return undefined;
+}
+
+async function isHostWireTarget(project: TsProject, receiver: Node, member: WireMember, target: Node | undefined): Promise<boolean> {
+	const resolved = target === undefined ? undefined : await project.resolvedSymbolName(target);
+	switch (member) {
+		case "streamFn":
+			if (resolved?.owner === "Agent") return true;
+			return (
+				(await hasEvery(project, receiver, ["streamFn", "state"])) ||
+				(await hasEvery(project, receiver, ["streamFn", "setSystemPrompt"])) ||
+				(await hasEvery(project, receiver, ["streamFn", "buildSideRequestContext"]))
+			);
+		case "buildSideRequestContext":
+			if (resolved?.owner === "Agent") return true;
+			return (
+				(await hasEvery(project, receiver, ["buildSideRequestContext", "state"])) ||
+				(await hasEvery(project, receiver, ["buildSideRequestContext", "streamFn"]))
+			);
+		case "convertMessagesToLlm":
+			if (resolved?.owner === "AgentSession") return true;
+			return (
+				(await hasEvery(project, receiver, ["convertMessagesToLlm", "agent"])) ||
+				(await hasEvery(project, receiver, ["convertMessagesToLlm", "sessionManager"]))
+			);
+	}
+}
+
+function recordWireOverride(site: Site, state: FileState, member: WireMember, at: Node): void {
+	const marked = marker(site, at, "wire-request");
+	if (marked === undefined) fail(site, "unexempted-wire-request-override", at);
+	else exempt(site, "wire-request", marked);
+	if (member === "streamFn") state.streamAssignments.push(at);
+	if (member === "buildSideRequestContext") state.hasSideContextAssignment = true;
+}
+
+async function literalProperty(project: TsProject, expression: Node): Promise<string | undefined> {
+	const node = skipParentheses(expression);
+	if (isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) return node.text;
+	return project.stringLiteralType(node);
+}
+
+async function inspectAssignment(site: Site, project: TsProject, assignment: BinaryExpression, state: FileState): Promise<void> {
+	const left = skipParentheses(assignment.left);
+	let receiver: Node | undefined;
+	let member: WireMember | undefined;
+	let target: Node | undefined;
+	if (isPropertyAccessExpression(left)) {
+		receiver = left.expression;
+		member = asWireMember(left.name.text);
+		target = left;
+	} else if (isElementAccessExpression(left)) {
+		receiver = left.expression;
+		member = asWireMember(await literalProperty(project, left.argumentExpression));
+	}
+	if (receiver === undefined || member === undefined) return;
+	if (await isHostWireTarget(project, receiver, member, target)) {
+		recordWireOverride(site, state, member, assignment);
+	}
+}
+
+async function inspectIndirectWireWrite(site: Site, project: TsProject, call: CallExpression, state: FileState): Promise<boolean> {
+	const callee = skipParentheses(call.expression);
+	if (!isPropertyAccessExpression(callee) || !isIdentifier(callee.expression)) return false;
+	if (callee.expression.text === "Reflect" && callee.name.text === "set") {
+		const [target, key] = call.arguments;
+		if (target === undefined || key === undefined) return true;
+		const member = asWireMember(await literalProperty(project, key));
+		if (member !== undefined && (await isHostWireTarget(project, target, member, undefined))) {
+			recordWireOverride(site, state, member, call);
+		}
+		return true;
+	}
+	if (callee.expression.text === "Object" && callee.name.text === "assign") {
+		const [target, ...sources] = call.arguments;
+		if (target === undefined) return true;
+		for (const source of sources) {
+			const literal = skipParentheses(source);
+			if (!isObjectLiteralExpression(literal)) continue;
+			for (const prop of literal.properties) {
+				let name: string | undefined;
+				if (isShorthandPropertyAssignment(prop)) name = isIdentifier(prop.name) ? prop.name.text : undefined;
+				else if (isPropertyAssignment(prop)) {
+					if (isIdentifier(prop.name) || isStringLiteral(prop.name) || isNoSubstitutionTemplateLiteral(prop.name)) {
+						name = prop.name.text;
+					}
+				}
+				const member = asWireMember(name);
+				if (member !== undefined && (await isHostWireTarget(project, target, member, undefined))) {
+					recordWireOverride(site, state, member, call);
+				}
+			}
+		}
+		return true;
+	}
+	return false;
+}
 
 async function onCall(site: Site, project: TsProject, call: CallExpression, state: FileState): Promise<void> {
 	const [event, handler] = call.arguments;
@@ -177,6 +294,12 @@ async function onCall(site: Site, project: TsProject, call: CallExpression, stat
 			else exempt(site, "context-mutation", marked);
 			return;
 		}
+		case "before_provider_request": {
+			const marked = marker(site, call, "wire-request");
+			if (marked === undefined) fail(site, "unexempted-wire-request-override", call);
+			else exempt(site, "wire-request", marked);
+			return;
+		}
 		case "turn_start":
 			if (await callsTurnStarted(project, handler)) state.turnStartedHook = true;
 			return;
@@ -186,6 +309,7 @@ async function onCall(site: Site, project: TsProject, call: CallExpression, stat
 async function inspectCall(site: Site, project: TsProject, call: CallExpression, state: FileState): Promise<void> {
 	const callee = skipParentheses(call.expression);
 	if (!watched(callee)) return;
+	if (await inspectIndirectWireWrite(site, project, call, state)) return;
 	const resolved = await project.resolvedSymbolName(callee);
 	if (resolved === undefined) return;
 	switch (resolved.name) {
@@ -233,9 +357,11 @@ async function inspectCall(site: Site, project: TsProject, call: CallExpression,
 async function fileFindings(file: SourceFile, relative: string, project: TsProject): Promise<FileFindings> {
 	const site: Site = { file, relative, comments: lineComments(file), findings: { failures: [], exemptions: [], sources: [] } };
 	const calls: CallExpression[] = [];
+	const assignments: BinaryExpression[] = [];
 	const scanReminders = !DELTA_HOME.test(relative);
 	const visit = (node: Node): void => {
 		if (isCallExpression(node)) calls.push(node);
+		else if (isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.EqualsToken) assignments.push(node);
 		if (
 			scanReminders &&
 			(isStringLiteral(node) ||
@@ -250,10 +376,19 @@ async function fileFindings(file: SourceFile, relative: string, project: TsProje
 		node.forEachChild(visit);
 	};
 	file.forEachChild(visit);
-	const state: FileState = { firstAfterTools: undefined, turnStartedHook: false };
+	const state: FileState = {
+		firstAfterTools: undefined,
+		turnStartedHook: false,
+		streamAssignments: [],
+		hasSideContextAssignment: false,
+	};
 	for (const call of calls) await inspectCall(site, project, call, state);
+	for (const assignment of assignments) await inspectAssignment(site, project, assignment, state);
 	if (state.firstAfterTools !== undefined && !state.turnStartedHook && !PROTOCOL_REPLAY_HOME.test(relative)) {
 		fail(site, "missing-delta-turn-started", state.firstAfterTools);
+	}
+	if (state.streamAssignments.length > 0 && !state.hasSideContextAssignment) {
+		for (const assignment of state.streamAssignments) fail(site, "unpaired-stream-override", assignment);
 	}
 	return site.findings;
 }

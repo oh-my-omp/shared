@@ -15,12 +15,12 @@ export type Witness = (typeof WITNESSES)[number];
 
 export type ChannelBRun = { readonly witness: Witness; readonly api: WireApi };
 
-const RESPONSES_ONLY: readonly WireApi[] = ["openai-responses"];
+const NATIVE_COMPACTION_APIS: readonly WireApi[] = ["anthropic-messages", "openai-responses"];
 
 const CHANNEL_B_APIS: Readonly<Record<Witness, readonly WireApi[]>> = {
-	witnessToolBatchAbortNextPrompt: RESPONSES_ONLY,
+	witnessToolBatchAbortNextPrompt: NATIVE_COMPACTION_APIS,
 	witnessMultiDeltaLocalCompactResume: WIRE_APIS,
-	witnessRemoteCompactResume: RESPONSES_ONLY,
+	witnessRemoteCompactResume: NATIVE_COMPACTION_APIS,
 	witnessSetActiveToolsMultiTurn: WIRE_APIS,
 	witnessBranchSwitchResume: WIRE_APIS,
 };

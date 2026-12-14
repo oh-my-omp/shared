@@ -668,9 +668,9 @@ function compactionPlan(trace: ProtocolTrace, api: WireApi): CompactionPlan {
 	if (local > 0 && remote > 0) {
 		throw new TraceCompileError("channel B drives one compaction kind per trace: omp picks the /compact method from the model config");
 	}
-	if (remote > 0 && api !== "openai-responses") {
+	if (remote > 0 && api !== "openai-responses" && api !== "anthropic-messages") {
 		throw new TraceCompileError(
-			`channel B drives remote_compact on openai-responses only: omp has no provider-native compaction for ${api}`,
+			`channel B drives remote_compact on openai-responses and anthropic-messages only: omp has no provider-native compaction for ${api}`,
 		);
 	}
 	if (remote > 0) return { kind: "provider-native", rule: 0, count: remote };
@@ -678,7 +678,36 @@ function compactionPlan(trace: ProtocolTrace, api: WireApi): CompactionPlan {
 	return { kind: "none" };
 }
 
-function compactionRules(compaction: CompactionPlan): ScenarioRule[] {
+function remoteCompactionResets(trace: ProtocolTrace): boolean {
+	let active: readonly string[] | undefined;
+	let resetPending = false;
+	for (const action of trace.actions) {
+		switch (action.kind) {
+			case "prompt":
+				resetPending = false;
+				break;
+			case "set_active_tools":
+				if (active !== undefined && action.names.join("\u0000") !== active.join("\u0000")) resetPending = true;
+				else if (active === undefined) resetPending = true;
+				active = action.names;
+				break;
+			case "branch_switch":
+				resetPending = true;
+				break;
+			case "remote_compact":
+				if (resetPending) return true;
+				break;
+			case "local_compact":
+			case "tool_call":
+			case "tool_result_delta":
+			case "abort":
+				break;
+		}
+	}
+	return false;
+}
+
+function compactionRules(compaction: CompactionPlan, api: WireApi, remoteReset: boolean): ScenarioRule[] {
 	switch (compaction.kind) {
 		case "none":
 			return [];
@@ -691,6 +720,15 @@ function compactionRules(compaction: CompactionPlan): ScenarioRule[] {
 				},
 			];
 		case "provider-native":
+			if (api === "anthropic-messages") {
+				return [
+					{
+						when: { kind: "isCompaction" },
+						action: { kind: "emit_anthropic_compaction", content: "harness remote summary" },
+						prefixPolicy: remoteReset ? "reset-expected" : "compaction-prefix",
+					},
+				];
+			}
 			return [
 				{
 					when: { kind: "containsText", text: COMPACTION_TRIGGER, scope: "last-message" },
@@ -715,7 +753,7 @@ export function compileScenario(trace: ProtocolTrace, options: ChannelBOptions):
 	const toolSets: string[][] = [];
 	const driverSteps: DriverStep[] = [];
 	const branchCuts: BranchCut[] = [];
-	const rules: ScenarioRule[] = compactionRules(compaction);
+	const rules: ScenarioRule[] = compactionRules(compaction, options.api, remoteCompactionResets(trace));
 	const replies = new Map<number, ModelAction>();
 	let cutPending: string | undefined;
 	const expectations: WireExpectation[] = [];

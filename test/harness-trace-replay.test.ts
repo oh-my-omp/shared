@@ -110,13 +110,13 @@ describe("channel B: witnesses omp cannot drive are refused before omp starts", 
 			}
 		}
 		const remoteOnly = (witness: string, api: string) =>
-			`${witness} ${api}: refused: channel B drives remote_compact on openai-responses only: omp has no provider-native compaction for ${api}`;
+			`${witness} ${api}: refused: channel B drives remote_compact on openai-responses and anthropic-messages only: omp has no provider-native compaction for ${api}`;
 		expect(outcomes).toEqual([
-			remoteOnly("witnessToolBatchAbortNextPrompt", "anthropic-messages"),
+			"witnessToolBatchAbortNextPrompt anthropic-messages: runs",
 			remoteOnly("witnessToolBatchAbortNextPrompt", "openai-completions"),
 			"witnessToolBatchAbortNextPrompt openai-responses: runs",
 			...WIRE_APIS.map((api) => `witnessMultiDeltaLocalCompactResume ${api}: runs`),
-			remoteOnly("witnessRemoteCompactResume", "anthropic-messages"),
+			"witnessRemoteCompactResume anthropic-messages: runs",
 			remoteOnly("witnessRemoteCompactResume", "openai-completions"),
 			"witnessRemoteCompactResume openai-responses: runs",
 			...WIRE_APIS.map((api) => `witnessSetActiveToolsMultiTurn ${api}: runs`),

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
-import type { PolicedSnapshot } from "../lib/harness/prefix-oracle.ts";
+import { checkPrefixTransition, type PolicedSnapshot } from "../lib/harness/prefix-oracle.ts";
 import { type HarnessProvider, startHarnessProvider } from "../lib/harness/provider-server.ts";
 import { matches, type Predicate, type RpcScenarioSpec, type ScenarioRule } from "../lib/harness/scenario.ts";
 
@@ -262,22 +262,45 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 	test(
 		"omp-subagent-more fork-task: the fork child keeps the parent's system prompt byte for byte across its turns",
 		async () => {
-			const cwd = await ownedCwd({});
+			const cwd = await ownedCwd({
+				"PROMPT-INJECT-harness.md": '---\ntarget: "*"\n---\nharness fork inject {{user_prompt[0]}}\n',
+				".omp/config.yml": [
+					"task:",
+					"  agentCompactionThresholdOverrides:",
+					'    "fork:self": 20000',
+					"  agentCacheRetentionOverrides:",
+					'    "fork:self": short',
+					"",
+				].join("\n"),
+			});
 			await mkdir(path.join(cwd, ".omp", "agents"), { recursive: true });
 			await copyFile(path.join(SUBAGENT_MORE, "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
 			const forkChild = { kind: "containsText", text: 'cause="fork_task"', scope: "messages" } as const;
+			const forkCompactSummary1 = "harness fork child compact summary 1";
+			const forkCompactSummary2 = "harness fork child compact summary 2";
+			const afterFirstCompact = { kind: "containsText", text: forkCompactSummary1, scope: "messages" } as const;
+			const afterSecondCompact = { kind: "containsText", text: forkCompactSummary2, scope: "messages" } as const;
 			const yieldReport: ScenarioRule["action"] = {
 				kind: "emit_tool_calls",
 				calls: [{ id: "call-yield", name: "yield", args: { data: { report: "fork done" } } }],
 			};
+			let compactSeq = 0;
 			const report = await run({
 				id: "exempt-fork-replica",
 				api: "anthropic-messages",
-				extensions: [FORK_TASK],
+				compaction: "provider-native",
+				extensions: [FORK_TASK, USER_PROMPT_INJECT],
 				cwd,
 				session: "persisted",
+				settings: {
+					providers: { cacheRetention: "long" },
+					compaction: { enabled: true, asyncEnabled: false, keepRecentTokens: 1, methodOrder: ["remote"] },
+				},
 				allowedLogs: [NO_TITLE_MODEL],
-				driverSteps: [{ kind: "prompt", text: "fork please" }],
+				driverSteps: [
+					{ kind: "prompt", text: "warm parent turn" },
+					{ kind: "prompt", text: "fork please" },
+				],
 				rules: [
 					{
 						when: { kind: "containsText", text: "You check one dispatch", scope: "system" },
@@ -285,11 +308,48 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 						prefixPolicy: "reset-expected",
 						action: text("report-limit: false"),
 					},
-					{ when: { kind: "all", of: [forkChild, { kind: "lastToolResult", contains: "fork-step" }] }, lane: "child", action: yieldReport },
-					{ when: forkChild, lane: "child", times: 1, action: bash("call-fork-step", "printf fork-step") },
+					{
+						when: { kind: "isCompaction" },
+						lane: "child",
+						prefixPolicy: "compaction-prefix",
+						action: () => {
+							compactSeq += 1;
+							return {
+								kind: "emit_anthropic_compaction",
+								content: compactSeq === 1 ? forkCompactSummary1 : forkCompactSummary2,
+								signature: `sig_fork_child_${compactSeq}`,
+							};
+						},
+					},
+					{
+						when: { kind: "all", of: [afterSecondCompact, { kind: "lastToolResult", contains: "post-compact-step-2" }] },
+						lane: "child",
+						action: yieldReport,
+					},
+					{
+						when: afterSecondCompact,
+						lane: "child",
+						prefixPolicy: "reset-expected",
+						times: 1,
+						action: bash("call-post-compact-2", "printf post-compact-step-2"),
+					},
+					{
+						when: afterFirstCompact,
+						lane: "child",
+						prefixPolicy: "reset-expected",
+						times: 1,
+						action: bash("call-post-compact-1", "printf post-compact-step-1"),
+					},
+					{
+						when: forkChild,
+						lane: "child",
+						times: 1,
+						action: bash("call-fork-step-1", `printf fork-step-one; : ${"x".repeat(48000)}`),
+					},
 					{ when: forkChild, lane: "child", action: yieldReport },
 					{
-						when: { kind: "turnIndex", equals: 0 },
+						when: { kind: "containsText", text: "fork please", scope: "last-message" },
+						times: 1,
 						action: {
 							kind: "emit_tool_calls",
 							calls: [{ id: "call-fork", name: "fork_task", args: { context: "fork ctx", tasks: [{ task: "fork child marker" }] } }],
@@ -302,11 +362,24 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 					{ when: { kind: "fallback" }, action: text("main ok") },
 				],
 			});
+			const main = lane(report, "main");
 			const child = lane(report, "child");
-			const parent = lane(report, "main")[0]?.snapshot;
-			strictAfterFirst(child);
-			expect(parent).toBeDefined();
-			expect(child.every((entry) => entry.snapshot.systemBlocks.join("\n") === parent?.systemBlocks.join("\n"))).toBe(true);
+			const parentForkRequest = main[1]?.snapshot;
+			const childFirst = child[0]?.snapshot;
+			const childCompactions = child.filter((entry) => entry.snapshot.isCompaction);
+			expect(parentForkRequest).toBeDefined();
+			expect(childFirst).toBeDefined();
+			expect(childCompactions).toHaveLength(2);
+			for (const entry of childCompactions) {
+				expect(entry.policy).toBe("compaction-prefix");
+				expect(entry.snapshot.cacheTtls).toEqual(["1h"]);
+			}
+			if (parentForkRequest && childFirst) {
+				expect(checkPrefixTransition(parentForkRequest, childFirst, "strict-append")).toBeUndefined();
+			}
+			const lastCompactAt = child.findLastIndex((entry) => entry.snapshot.isCompaction);
+			expect(lastCompactAt).toBeGreaterThanOrEqual(2);
+			expect(child.slice(lastCompactAt + 1).map((entry) => entry.policy)).toEqual(["reset-expected", "strict-append"]);
 			const waited = report.toolResults.find((result) => result.toolName === "wait");
 			expect(JSON.stringify(waited?.result)).toContain("fork done");
 		},

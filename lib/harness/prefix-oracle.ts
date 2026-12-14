@@ -1,6 +1,6 @@
 import type { WireRequestSnapshot } from "./wire-schema.ts";
 
-export type PrefixPolicy = "strict-append" | "reset-expected";
+export type PrefixPolicy = "strict-append" | "compaction-prefix" | "reset-expected";
 
 export type PrefixViolation = {
 	readonly betweenTurns: readonly [number, number];
@@ -48,6 +48,20 @@ function compareCount(prev: WireRequestSnapshot, next: WireRequestSnapshot, segm
 	return compareBytes(prev, next, segment, String(expected), String(actual));
 }
 
+function comparableSystemBlocks(blocks: readonly string[]): readonly string[] {
+	return blocks.filter((block) => !block.startsWith("x-anthropic-billing-header:"));
+}
+
+function compareOptional(
+	prev: WireRequestSnapshot,
+	next: WireRequestSnapshot,
+	segment: string,
+	expected: string | null,
+	actual: string | null,
+) {
+	return compareBytes(prev, next, segment, expected ?? "", actual ?? "");
+}
+
 export function checkPrefixTransition(
 	prev: WireRequestSnapshot,
 	next: WireRequestSnapshot,
@@ -57,12 +71,15 @@ export function checkPrefixTransition(
 		case "reset-expected":
 			return undefined;
 		case "strict-append":
+		case "compaction-prefix":
 			break;
 	}
-	const systemCount = compareCount(prev, next, "system.count", prev.systemBlocks.length, next.systemBlocks.length);
+	const prevSystem = comparableSystemBlocks(prev.systemBlocks);
+	const nextSystem = comparableSystemBlocks(next.systemBlocks);
+	const systemCount = compareCount(prev, next, "system.count", prevSystem.length, nextSystem.length);
 	if (systemCount !== undefined) return systemCount;
-	for (const [index, block] of prev.systemBlocks.entries()) {
-		const found = compareBytes(prev, next, `system[${index}]`, block, next.systemBlocks[index] ?? "");
+	for (const [index, block] of prevSystem.entries()) {
+		const found = compareBytes(prev, next, `system[${index}]`, block, nextSystem[index] ?? "");
 		if (found !== undefined) return found;
 	}
 	const toolCount = compareCount(prev, next, "tools.count", prev.tools.length, next.tools.length);
@@ -73,6 +90,27 @@ export function checkPrefixTransition(
 		if (name !== undefined) return name;
 		const schema = compareBytes(prev, next, `tools[${index}].schema`, tool.rawSchemaJson, actual?.rawSchemaJson ?? "");
 		if (schema !== undefined) return schema;
+	}
+	const cacheTtls = compareBytes(prev, next, "cacheTtls", JSON.stringify(prev.cacheTtls), JSON.stringify(next.cacheTtls));
+	if (cacheTtls !== undefined) return cacheTtls;
+	const thinking = compareOptional(prev, next, "thinking", prev.thinkingJson, next.thinkingJson);
+	if (thinking !== undefined) return thinking;
+	const outputConfig = compareOptional(prev, next, "outputConfig", prev.outputConfigJson, next.outputConfigJson);
+	if (outputConfig !== undefined) return outputConfig;
+	const serviceTier = compareOptional(prev, next, "serviceTier", prev.serviceTier, next.serviceTier);
+	if (serviceTier !== undefined) return serviceTier;
+	const promptCacheKey = compareOptional(prev, next, "promptCacheKey", prev.promptCacheKey, next.promptCacheKey);
+	if (promptCacheKey !== undefined) return promptCacheKey;
+	if (policy === "compaction-prefix") {
+		if (next.messages.length === 0 || next.messages.length > prev.messages.length) {
+			return compareCount(prev, next, "messages.count", prev.messages.length, next.messages.length);
+		}
+		for (const [index, message] of next.messages.entries()) {
+			const expected = prev.messages[index]?.contentWithoutCacheControlJson ?? "";
+			const found = compareBytes(prev, next, `messages[${index}]`, expected, message.contentWithoutCacheControlJson);
+			if (found !== undefined) return found;
+		}
+		return undefined;
 	}
 	if (next.messages.length < prev.messages.length) {
 		return compareCount(prev, next, "messages.count", prev.messages.length, next.messages.length);

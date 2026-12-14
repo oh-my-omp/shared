@@ -81,6 +81,8 @@ export type GateFailure =
 	| { readonly kind: "dynamic-system-prompt"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "direct-set-system-prompt"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "unexempted-context-hook"; readonly file: string; readonly line: number; readonly text: string }
+	| { readonly kind: "unexempted-wire-request-override"; readonly file: string; readonly line: number; readonly text: string }
+	| { readonly kind: "unpaired-stream-override"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "raw-sourced-system-reminder"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "dynamic-delta-source"; readonly file: string; readonly line: number; readonly text: string }
 	| {
@@ -118,7 +120,7 @@ export type GateFailure =
 	| { readonly kind: "orphan-exempt-coverage"; readonly cover: ExemptCoverage }
 	| { readonly kind: "invalid-exempt-coverage"; readonly reason: string };
 
-export type CachePrefixRule = "system-prompt" | "context-mutation";
+export type CachePrefixRule = "system-prompt" | "context-mutation" | "wire-request";
 
 export type ExemptCoverage = {
 	readonly file: string;
@@ -132,7 +134,8 @@ export type CoverageGap =
 	| { readonly kind: "no-coverage" }
 	| { readonly kind: "suite-missing"; readonly suite: string }
 	| { readonly kind: "suite-not-fast-e2e"; readonly suite: string }
-	| { readonly kind: "case-missing"; readonly suite: string; readonly case: string };
+	| { readonly kind: "case-missing"; readonly suite: string; readonly case: string }
+	| { readonly kind: "case-missing-compaction-prefix"; readonly suite: string; readonly case: string };
 
 export type CachePrefixExemption = {
 	readonly rule: CachePrefixRule;
@@ -158,6 +161,7 @@ export type GateName =
 	| "canonical-active-tools"
 	| "no-dynamic-system-prompt"
 	| "context-hook-audit"
+	| "wire-request-audit"
 	| "delta-channel-discipline"
 	| "exempt-e2e-coverage";
 
@@ -210,6 +214,8 @@ export function stageOf(failure: Failure): Stage {
 		case "dynamic-system-prompt":
 		case "direct-set-system-prompt":
 		case "unexempted-context-hook":
+		case "unexempted-wire-request-override":
+		case "unpaired-stream-override":
 		case "raw-sourced-system-reminder":
 		case "dynamic-delta-source":
 		case "duplicate-delta-source":
@@ -302,6 +308,10 @@ export function describeFailure(failure: Failure): string {
 			return `${failure.file}:${failure.line}: direct-set-system-prompt: '${failure.text}' replaces the system prompt; mark it with '// CACHE-PREFIX-EXEMPT(system-prompt): <reason>' if the prefix change is intended`;
 		case "unexempted-context-hook":
 			return `${failure.file}:${failure.line}: unexempted-context-hook: the context handler '${failure.text}' can rewrite message history ahead of the cached tail; mark it with '// CACHE-PREFIX-EXEMPT(context-mutation): <reason>'`;
+		case "unexempted-wire-request-override":
+			return `${failure.file}:${failure.line}: unexempted-wire-request-override: '${failure.text}' intercepts outgoing wire requests or side-request context; mark it with '// CACHE-PREFIX-EXEMPT(wire-request): <reason>'`;
+		case "unpaired-stream-override":
+			return `${failure.file}:${failure.line}: unpaired-stream-override: '${failure.text}' overrides Agent.streamFn without pairing Agent.buildSideRequestContext in the same module, so side requests and remote compaction can miss the live cache prefix`;
 		case "raw-sourced-system-reminder":
 			return `${failure.file}:${failure.line}: raw-sourced-system-reminder: '${failure.text}' writes a sourced system-reminder envelope by hand; build it with createDeltaStream(source)`;
 		case "dynamic-delta-source":
@@ -329,5 +339,7 @@ function gapText(gap: CoverageGap): string {
 			return `names the shared suite ${gap.suite}, which never calls runOmpScenario`;
 		case "case-missing":
 			return `names the case '${gap.case}', which ${gap.suite} does not declare`;
+		case "case-missing-compaction-prefix":
+			return `names the case '${gap.case}' in ${gap.suite}, which does not exercise prefixPolicy 'compaction-prefix'`;
 	}
 }

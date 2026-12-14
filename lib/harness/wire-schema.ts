@@ -20,6 +20,12 @@ export type WireRequestSnapshot = {
 	readonly tools: readonly WireToolSnapshot[];
 	readonly messages: readonly WireMessageSnapshot[];
 	readonly cacheBreakpoints: readonly string[];
+	readonly cacheTtls: readonly string[];
+	readonly thinkingJson: string | null;
+	readonly outputConfigJson: string | null;
+	readonly serviceTier: string | null;
+	readonly promptCacheKey: string | null;
+	readonly isCompaction: boolean;
 };
 
 export type ToolCallSpec = { readonly id?: string; readonly name: string; readonly args: Record<string, unknown> };
@@ -31,7 +37,8 @@ export type ModelAction =
 	| { readonly kind: "emit_tool_calls"; readonly calls: readonly ToolCallSpec[] }
 	| { readonly kind: "emit_tool_calls_raw"; readonly calls: readonly RawToolCallSpec[] }
 	| { readonly kind: "emit_error"; readonly status: number; readonly errorType: string; readonly message: string }
-	| { readonly kind: "emit_remote_compaction"; readonly replacementHistory: readonly unknown[]; readonly text?: string };
+	| { readonly kind: "emit_remote_compaction"; readonly replacementHistory: readonly unknown[]; readonly text?: string }
+	| { readonly kind: "emit_anthropic_compaction"; readonly content: string; readonly signature?: string };
 
 export const WIRE_APIS = ["anthropic-messages", "openai-completions", "openai-responses"] as const satisfies readonly WireApi[];
 
@@ -55,6 +62,12 @@ export const WireRequestSnapshotSchema: ZodLikeSchema<WireRequestSnapshot> = z.o
 	tools: z.array(WireToolSnapshotSchema),
 	messages: z.array(WireMessageSnapshotSchema),
 	cacheBreakpoints: z.array(z.string()),
+	cacheTtls: z.array(z.string()),
+	thinkingJson: z.union([z.string(), z.null()]),
+	outputConfigJson: z.union([z.string(), z.null()]),
+	serviceTier: z.union([z.string(), z.null()]),
+	promptCacheKey: z.union([z.string(), z.null()]),
+	isCompaction: z.boolean(),
 });
 
 const ToolCallSpecSchema = z.object({ id: z.string().optional(), name: z.string(), args: z.record(z.unknown()) });
@@ -67,4 +80,5 @@ export const ModelActionSchema: ZodLikeSchema<ModelAction> = z.union([
 	z.object({ kind: z.literal("emit_tool_calls_raw"), calls: z.array(RawToolCallSpecSchema).min(1) }),
 	z.object({ kind: z.literal("emit_error"), status: z.number().int(), errorType: z.string(), message: z.string() }),
 	z.object({ kind: z.literal("emit_remote_compaction"), replacementHistory: z.array(z.unknown()), text: z.string().optional() }),
+	z.object({ kind: z.literal("emit_anthropic_compaction"), content: z.string(), signature: z.string().optional() }),
 ]);

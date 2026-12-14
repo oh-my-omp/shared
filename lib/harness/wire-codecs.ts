@@ -20,15 +20,29 @@ const AnthropicBody = z.object({
 	system: z.union([z.string(), RecordList]).optional(),
 	tools: RecordList.optional(),
 	messages: RecordList,
+	thinking: z.unknown().optional(),
+	output_config: z.unknown().optional(),
+	service_tier: z.string().optional(),
+	compaction: z.record(z.unknown()).optional(),
 });
 
-const ChatBody = z.object({ model: z.string(), tools: RecordList.optional(), messages: RecordList });
+const ChatBody = z.object({
+	model: z.string(),
+	tools: RecordList.optional(),
+	messages: RecordList,
+	service_tier: z.string().optional(),
+	prompt_cache_key: z.string().optional(),
+});
 
 const ResponsesBody = z.object({
 	model: z.string(),
 	instructions: z.string().optional(),
 	tools: RecordList.optional(),
 	input: z.union([z.string(), RecordList]),
+	reasoning: z.unknown().optional(),
+	service_tier: z.string().optional(),
+	prompt_cache_key: z.string().optional(),
+	prompt_cache_retention: z.string().optional(),
 });
 
 const SYSTEM_ROLES: Readonly<Record<string, true>> = { system: true, developer: true };
@@ -42,22 +56,36 @@ function text(value: unknown): string {
 	return typeof value === "string" ? value : "";
 }
 
-type Stripped = { readonly value: unknown; readonly breakpoints: readonly string[] };
+type Stripped = { readonly value: unknown; readonly breakpoints: readonly string[]; readonly ttls: readonly string[] };
+
+function cacheTtlOf(cacheControl: unknown): string | undefined {
+	if (!isRecord(cacheControl)) return undefined;
+	return typeof cacheControl.ttl === "string" ? cacheControl.ttl : "5m";
+}
+
+function recordCacheControl(record: Json, at: string, breakpoints: string[], ttls: Set<string>): void {
+	if (!("cache_control" in record) || record.cache_control == null) return;
+	breakpoints.push(at);
+	const ttl = cacheTtlOf(record.cache_control);
+	if (ttl !== undefined) ttls.add(ttl);
+}
 
 function stripBlocks(content: unknown, at: string): Stripped {
-	if (!Array.isArray(content)) return { value: content, breakpoints: [] };
+	if (!Array.isArray(content)) return { value: content, breakpoints: [], ttls: [] };
 	const breakpoints: string[] = [];
+	const ttls = new Set<string>();
 	const value = content.map((block, index) => {
 		if (!isRecord(block)) return block;
 		const here = `${at}[${index}]`;
-		if ("cache_control" in block) breakpoints.push(here);
+		recordCacheControl(block, here, breakpoints, ttls);
 		const bare = without(block, "cache_control");
 		if (block.type !== "tool_result" || !Array.isArray(bare.content)) return bare;
 		const nested = stripBlocks(bare.content, `${here}.content`);
 		breakpoints.push(...nested.breakpoints);
+		for (const ttl of nested.ttls) ttls.add(ttl);
 		return { ...bare, content: nested.value };
 	});
-	return { value, breakpoints };
+	return { value, breakpoints, ttls: [...ttls] };
 }
 
 function canonicalContent(api: WireApi, content: unknown): unknown {
@@ -65,30 +93,40 @@ function canonicalContent(api: WireApi, content: unknown): unknown {
 	return [{ type: "text", text: content }];
 }
 
-function messageSnapshot(api: WireApi, message: Json, index: number, role: string, breakpoints: string[]): WireMessageSnapshot {
+function messageSnapshot(
+	api: WireApi,
+	message: Json,
+	index: number,
+	role: string,
+	breakpoints: string[],
+	ttls: Set<string>,
+): WireMessageSnapshot {
 	const at = `messages[${index}]`;
-	if ("cache_control" in message) breakpoints.push(at);
+	recordCacheControl(message, at, breakpoints, ttls);
 	const content = stripBlocks(canonicalContent(api, message.content), `${at}.content`);
 	breakpoints.push(...content.breakpoints);
+	for (const ttl of content.ttls) ttls.add(ttl);
 	const bare = "content" in message ? { ...without(message, "cache_control"), content: content.value } : without(message, "cache_control");
 	return { index, role, rawJson: JSON.stringify(message), contentWithoutCacheControlJson: JSON.stringify(bare) };
 }
 
-function toolSnapshot(tool: Json, index: number, name: string, breakpoints: string[]): WireToolSnapshot {
-	if ("cache_control" in tool) breakpoints.push(`tools[${index}]`);
+function toolSnapshot(tool: Json, index: number, name: string, breakpoints: string[], ttls: Set<string>): WireToolSnapshot {
+	recordCacheControl(tool, `tools[${index}]`, breakpoints, ttls);
 	return { name, rawSchemaJson: JSON.stringify(without(tool, "cache_control")) };
 }
 
-function systemText(content: unknown, at: string, breakpoints: string[]): string {
+function systemText(content: unknown, at: string, breakpoints: string[], ttls: Set<string>): string {
 	if (typeof content === "string") return content;
 	const stripped = stripBlocks(content, at);
 	breakpoints.push(...stripped.breakpoints);
+	for (const ttl of stripped.ttls) ttls.add(ttl);
 	return JSON.stringify(stripped.value);
 }
 
 function anthropicSnapshot(turnIndex: number, raw: string, body: unknown): WireRequestSnapshot {
 	const parsed = AnthropicBody.parse(body);
 	const breakpoints: string[] = [];
+	const ttls = new Set<string>();
 	const system = parsed.system;
 	const systemBlocks =
 		system === undefined
@@ -96,7 +134,7 @@ function anthropicSnapshot(turnIndex: number, raw: string, body: unknown): WireR
 			: typeof system === "string"
 				? [system]
 				: system.map((block, index) => {
-						if ("cache_control" in block) breakpoints.push(`system[${index}]`);
+						recordCacheControl(block, `system[${index}]`, breakpoints, ttls);
 						return typeof block.text === "string" ? block.text : JSON.stringify(without(block, "cache_control"));
 					});
 	return {
@@ -105,11 +143,17 @@ function anthropicSnapshot(turnIndex: number, raw: string, body: unknown): WireR
 		model: parsed.model,
 		rawBodyBytes: raw,
 		systemBlocks,
-		tools: (parsed.tools ?? []).map((tool, index) => toolSnapshot(tool, index, text(tool.name), breakpoints)),
+		tools: (parsed.tools ?? []).map((tool, index) => toolSnapshot(tool, index, text(tool.name), breakpoints, ttls)),
 		messages: parsed.messages.map((message, index) =>
-			messageSnapshot("anthropic-messages", message, index, text(message.role), breakpoints),
+			messageSnapshot("anthropic-messages", message, index, text(message.role), breakpoints, ttls),
 		),
 		cacheBreakpoints: breakpoints,
+		cacheTtls: [...ttls].sort(),
+		thinkingJson: parsed.thinking === undefined ? null : JSON.stringify(parsed.thinking),
+		outputConfigJson: parsed.output_config === undefined ? null : JSON.stringify(parsed.output_config),
+		serviceTier: parsed.service_tier ?? null,
+		promptCacheKey: null,
+		isCompaction: isRecord(parsed.compaction) && parsed.compaction.type === "summarize",
 	};
 }
 
@@ -121,27 +165,38 @@ function leadingSystem(items: readonly Json[]): number {
 function chatSnapshot(turnIndex: number, raw: string, body: unknown): WireRequestSnapshot {
 	const parsed = ChatBody.parse(body);
 	const breakpoints: string[] = [];
+	const ttls = new Set<string>();
 	const head = leadingSystem(parsed.messages);
 	return {
 		turnIndex,
 		api: "openai-completions",
 		model: parsed.model,
 		rawBodyBytes: raw,
-		systemBlocks: parsed.messages.slice(0, head).map((message, index) => systemText(message.content, `system[${index}]`, breakpoints)),
+		systemBlocks: parsed.messages
+			.slice(0, head)
+			.map((message, index) => systemText(message.content, `system[${index}]`, breakpoints, ttls)),
 		tools: (parsed.tools ?? []).map((tool, index) => {
 			const fn = isRecord(tool.function) ? tool.function : {};
-			return toolSnapshot(tool, index, text(fn.name) || text(tool.name), breakpoints);
+			return toolSnapshot(tool, index, text(fn.name) || text(tool.name), breakpoints, ttls);
 		}),
 		messages: parsed.messages
 			.slice(head)
-			.map((message, index) => messageSnapshot("openai-completions", message, index, text(message.role), breakpoints)),
+			.map((message, index) => messageSnapshot("openai-completions", message, index, text(message.role), breakpoints, ttls)),
 		cacheBreakpoints: breakpoints,
+		cacheTtls: [...ttls].sort(),
+		thinkingJson: null,
+		outputConfigJson: null,
+		serviceTier: parsed.service_tier ?? null,
+		promptCacheKey: parsed.prompt_cache_key ?? null,
+		isCompaction: false,
 	};
 }
 
 function responsesSnapshot(turnIndex: number, raw: string, body: unknown): WireRequestSnapshot {
 	const parsed = ResponsesBody.parse(body);
 	const breakpoints: string[] = [];
+	const ttls = new Set<string>();
+	if (parsed.prompt_cache_retention !== undefined) ttls.add(parsed.prompt_cache_retention);
 	const input: readonly Json[] = typeof parsed.input === "string" ? [{ role: "user", content: parsed.input }] : parsed.input;
 	const head = leadingSystem(input);
 	const instructions = parsed.instructions === undefined ? [] : [parsed.instructions];
@@ -152,13 +207,19 @@ function responsesSnapshot(turnIndex: number, raw: string, body: unknown): WireR
 		rawBodyBytes: raw,
 		systemBlocks: [
 			...instructions,
-			...input.slice(0, head).map((item, index) => systemText(item.content, `system[${index + instructions.length}]`, breakpoints)),
+			...input.slice(0, head).map((item, index) => systemText(item.content, `system[${index + instructions.length}]`, breakpoints, ttls)),
 		],
-		tools: (parsed.tools ?? []).map((tool, index) => toolSnapshot(tool, index, text(tool.name) || text(tool.type), breakpoints)),
+		tools: (parsed.tools ?? []).map((tool, index) => toolSnapshot(tool, index, text(tool.name) || text(tool.type), breakpoints, ttls)),
 		messages: input
 			.slice(head)
-			.map((item, index) => messageSnapshot("openai-responses", item, index, text(item.role) || text(item.type), breakpoints)),
+			.map((item, index) => messageSnapshot("openai-responses", item, index, text(item.role) || text(item.type), breakpoints, ttls)),
 		cacheBreakpoints: breakpoints,
+		cacheTtls: [...ttls].sort(),
+		thinkingJson: parsed.reasoning === undefined ? null : JSON.stringify(parsed.reasoning),
+		outputConfigJson: null,
+		serviceTier: parsed.service_tier ?? null,
+		promptCacheKey: parsed.prompt_cache_key ?? null,
+		isCompaction: false,
 	};
 }
 
@@ -320,7 +381,12 @@ function anthropicStream(action: ModelAction, context: EncodeContext): Response 
 		index++;
 	};
 	let stopReason = "end_turn";
-	if (action.kind === "emit_text") {
+	if (action.kind === "emit_anthropic_compaction") {
+		stopReason = "compaction";
+		const signature = action.signature ?? `harness-compact-sig-${context.turnIndex}`;
+		block({ type: "compaction", content: action.content, signature }, []);
+		output += tokens(action.content.length);
+	} else if (action.kind === "emit_text") {
 		if (action.thinking !== undefined) {
 			block({ type: "thinking", thinking: "", signature: "" }, [
 				{ type: "thinking_delta", thinking: action.thinking },
@@ -341,7 +407,22 @@ function anthropicStream(action: ModelAction, context: EncodeContext): Response 
 		sse("message_delta", {
 			type: "message_delta",
 			delta: { stop_reason: stopReason, stop_sequence: null },
-			usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+			usage:
+				action.kind === "emit_anthropic_compaction"
+					? {
+							input_tokens: input,
+							output_tokens: output,
+							iterations: [
+								{
+									type: "compaction",
+									input_tokens: input,
+									output_tokens: output,
+									cache_read_input_tokens: 0,
+									cache_creation_input_tokens: 0,
+								},
+							],
+						}
+					: { input_tokens: input, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
 		}),
 	);
 	frames.push(sse("message_stop", { type: "message_stop" }));
@@ -355,6 +436,11 @@ function chatStream(action: ModelAction, context: EncodeContext): Response {
 	if (action.kind === "emit_remote_compaction") {
 		return jsonError(400, {
 			error: { message: "emit_remote_compaction is only encodable on openai-responses", type: "invalid_request_error" },
+		});
+	}
+	if (action.kind === "emit_anthropic_compaction") {
+		return jsonError(400, {
+			error: { message: "emit_anthropic_compaction is only encodable on anthropic-messages", type: "invalid_request_error" },
 		});
 	}
 	const id = `chatcmpl-harness-${context.turnIndex}`;
@@ -408,6 +494,11 @@ function chatStream(action: ModelAction, context: EncodeContext): Response {
 function responsesStream(action: ModelAction, context: EncodeContext): Response {
 	if (action.kind === "emit_error") {
 		return jsonError(action.status, { error: { message: action.message, type: action.errorType, code: action.errorType } });
+	}
+	if (action.kind === "emit_anthropic_compaction") {
+		return jsonError(400, {
+			error: { message: "emit_anthropic_compaction is only encodable on anthropic-messages", type: "invalid_request_error" },
+		});
 	}
 	const responseId = `resp_harness_${context.turnIndex}`;
 	let sequence = 0;
