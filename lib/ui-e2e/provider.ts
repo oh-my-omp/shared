@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { UiE2eModel, UiE2eProviderScript, UiE2eRequest, UiE2eScenario, UiE2eTurn } from "../../src/ui-e2e.ts";
+import { DISCOVERY_DISABLED_PROVIDERS } from "../omp-discovery.ts";
 
 export const UI_E2E_PROVIDER = "scripted";
 export const OBSERVE_ENV = "OMOMP_UI_E2E_OBSERVE_URL";
@@ -224,6 +225,7 @@ export function buildConfigJson(scenario: UiE2eScenario): string {
 			spelling: { autocomplete: "off" },
 			composer: { predictions: false },
 			models: { noSpotlight: true },
+			disabledProviders: DISCOVERY_DISABLED_PROVIDERS,
 			...scenario.config,
 			auth: { encrypt: false, ...existingAuth },
 		},
