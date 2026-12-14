@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { DISCOVERY_DISABLED_PROVIDERS } from "../omp-discovery.ts";
 import type { PolicedSnapshot, PrefixViolation } from "./prefix-oracle.ts";
 import { HARNESS_MODEL_ID, type HarnessProvider, type ProviderDiagnostic } from "./provider-server.ts";
 import type { DriverStep, RpcScenarioSpec, ScenarioSpec, TernScenarioSpec, TernStep } from "./scenario.ts";
@@ -141,6 +142,7 @@ export async function prepareAgentDir(provider: HarnessProvider, spec: ScenarioS
 		spelling: { autocomplete: "off" },
 		composer: { predictions: false },
 		models: { noSpotlight: true },
+		disabledProviders: DISCOVERY_DISABLED_PROVIDERS,
 		...spec.settings,
 		...(compactionMode === "provider-native" && spec.api === "anthropic-messages"
 			? { compaction: { methodOrder: ["remote"], ...specCompaction } }
