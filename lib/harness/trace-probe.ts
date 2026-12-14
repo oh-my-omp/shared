@@ -42,6 +42,11 @@ export function parseProbePlan(text: string | undefined): ProbePlan {
 export default function traceProbe(pi: ExtensionAPI): void {
 	const plan = parseProbePlan(process.env[TRACE_PLAN_ENV]);
 	const deltas = createDeltaStream(PROBE_SOURCE);
+	const sequenced = plan.toolResults.map((result) => ({
+		result,
+		batch: result.toolCallId.slice(result.toolCallId.lastIndexOf("-") + 1),
+		done: Promise.withResolvers<void>(),
+	}));
 	let prompts = 0;
 	pi.on("turn_start", () => {
 		deltas.turnStarted();
@@ -51,10 +56,22 @@ export default function traceProbe(pi: ExtensionAPI): void {
 		prompts += 1;
 		return delta === undefined ? undefined : deltas.atPrompt(ctx, delta);
 	});
-	pi.on("tool_result", (event, ctx) => {
+	pi.on("tool_result", async (event, ctx) => {
 		const [callId] = event.toolCallId.split("|");
-		const planned = plan.toolResults.find((result) => result.toolCallId === callId);
-		return planned === undefined ? undefined : deltas.afterTools(ctx, planned.delta);
+		const at = sequenced.findIndex((entry) => entry.result.toolCallId === callId);
+		const entry = sequenced[at];
+		if (entry === undefined) return undefined;
+		await Promise.all(
+			sequenced
+				.slice(0, at)
+				.filter((earlier) => earlier.batch === entry.batch)
+				.map((earlier) => earlier.done.promise),
+		);
+		try {
+			return deltas.afterTools(ctx, entry.result.delta);
+		} finally {
+			entry.done.resolve();
+		}
 	});
 	pi.registerCommand(TRACE_TOOLS_COMMAND, {
 		description: "Apply one planned active tool set",
