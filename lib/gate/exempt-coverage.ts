@@ -3,9 +3,9 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { type ZodLikeSchema, z } from "@oh-my-pi/omptype/zod";
 import type { CallExpression, Node } from "typescript/unstable/ast";
-import { isCallExpression, isIdentifier, isStringLiteral } from "typescript/unstable/ast/is";
+import { isCallExpression, isIdentifier, isPropertyAccessExpression, isStringLiteral } from "typescript/unstable/ast/is";
 import type { CachePrefixExemption, CachePrefixRule, ExemptCoverage, GateFailure } from "./model.ts";
-import type { TsHost } from "./ts-project.ts";
+import type { TsHost, TsProject } from "./ts-project.ts";
 
 export const EXEMPT_COVERAGE_FILE = "cache-prefix-exempt-e2e.json";
 export const SHARED_ROOT = path.resolve(import.meta.dir, "..", "..");
@@ -15,9 +15,9 @@ type CoverageFailure = Extract<GateFailure, { readonly kind: "unverified-exempt"
 type Suite =
 	| { readonly kind: "missing" }
 	| { readonly kind: "not-fast-e2e" }
-	| { readonly kind: "fast-e2e"; readonly cases: ReadonlySet<string> };
+	| { readonly kind: "fast-e2e"; readonly cases: ReadonlySet<string>; readonly compactionPrefixCases: ReadonlySet<string> };
 
-const RULE: ZodLikeSchema<CachePrefixRule> = z.enum(["system-prompt", "context-mutation"]);
+const RULE: ZodLikeSchema<CachePrefixRule> = z.enum(["system-prompt", "context-mutation", "wire-request"]);
 
 const COVERAGE: ZodLikeSchema<{ readonly covers: readonly ExemptCoverage[] }> = z.object({
 	covers: z.array(z.object({ file: z.string(), rule: RULE, reason: z.string(), sharedSuite: z.string(), case: z.string() })),
@@ -51,6 +51,23 @@ function calls(node: Node, into: CallExpression[]): CallExpression[] {
 	return into;
 }
 
+async function usesCompactionPrefix(project: TsProject, root: Node): Promise<boolean> {
+	const candidates: Node[] = [];
+	const visit = (node: Node): void => {
+		if (isStringLiteral(node) || isIdentifier(node) || isPropertyAccessExpression(node)) candidates.push(node);
+		node.forEachChild(visit);
+	};
+	visit(root);
+	for (const candidate of candidates) {
+		if (isStringLiteral(candidate)) {
+			if (candidate.text === "compaction-prefix") return true;
+			continue;
+		}
+		if ((await project.stringLiteralType(candidate)) === "compaction-prefix") return true;
+	}
+	return false;
+}
+
 async function inspectSuite(host: TsHost, file: string): Promise<Suite> {
 	if (!existsSync(file)) return { kind: "missing" };
 	const project = await host.open([file]);
@@ -58,15 +75,19 @@ async function inspectSuite(host: TsHost, file: string): Promise<Suite> {
 	if (source === undefined) return { kind: "missing" };
 	const found = calls(source, []);
 	const cases = new Set<string>();
+	const compactionPrefixCases = new Set<string>();
 	let drivesOmp = false;
 	for (const call of found) {
-		const [first] = call.arguments;
+		const [first, second] = call.arguments;
 		if (isIdentifier(call.expression) && TEST_CALLEES[call.expression.text] === true && first !== undefined && isStringLiteral(first)) {
 			cases.add(first.text);
+			if (second !== undefined && (await usesCompactionPrefix(project, second))) {
+				compactionPrefixCases.add(first.text);
+			}
 		}
 		if ((await project.resolvedSymbolName(call.expression))?.name === "runOmpScenario") drivesOmp = true;
 	}
-	return drivesOmp ? { kind: "fast-e2e", cases } : { kind: "not-fast-e2e" };
+	return drivesOmp ? { kind: "fast-e2e", cases, compactionPrefixCases } : { kind: "not-fast-e2e" };
 }
 
 export async function checkExemptCoverage(input: {
@@ -106,6 +127,12 @@ export async function checkExemptCoverage(input: {
 						kind: "unverified-exempt",
 						exemption,
 						gap: { kind: "case-missing", suite: cover.sharedSuite, case: cover.case },
+					});
+				} else if (exemption.rule === "wire-request" && !suite.compactionPrefixCases.has(cover.case)) {
+					failures.push({
+						kind: "unverified-exempt",
+						exemption,
+						gap: { kind: "case-missing-compaction-prefix", suite: cover.sharedSuite, case: cover.case },
 					});
 				}
 				break;

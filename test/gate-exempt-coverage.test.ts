@@ -9,8 +9,15 @@ const SUITES: Readonly<Record<string, string>> = {
 	"test/fast.test.ts": [
 		'import { test } from "bun:test";',
 		`import { runOmpScenario } from ${JSON.stringify(path.join(SHARED_ROOT, "lib", "harness", "omp-runner.ts"))};`,
+		'const COMPACT_POLICY = "compaction-prefix" as const;',
 		'test("covers the replaced prompt", async () => {',
 		"\tawait runOmpScenario();",
+		"});",
+		'test("covers wire request with compaction prefix literal", async () => {',
+		'\tawait runOmpScenario({ prefixPolicy: "compaction-prefix" });',
+		"});",
+		'test("covers wire request with compaction prefix const", async () => {',
+		"\tawait runOmpScenario({ prefixPolicy: COMPACT_POLICY });",
 		"});",
 	].join("\n"),
 	"test/plain.test.ts": ['import { test } from "bun:test";', 'test("covers the context hook", () => {});'].join("\n"),
@@ -103,5 +110,28 @@ describe("exempt-e2e-coverage gate", () => {
 		const wrongShape = await check(JSON.stringify({ covers: [{ file: "src/a.ts", rule: "everything" }] }), [covered]);
 		expect(notJson.map((failure) => failure.kind)).toEqual(["invalid-exempt-coverage"]);
 		expect(wrongShape.map((failure) => failure.kind)).toEqual(["invalid-exempt-coverage"]);
+	});
+
+	test("wire-request exemptions require a fast E2E case that exercises compaction-prefix", async () => {
+		const withLiteral: CachePrefixExemption = { rule: "wire-request", file: "src/w1.ts", line: 10, reason: "literal" };
+		const withConst: CachePrefixExemption = { rule: "wire-request", file: "src/w2.ts", line: 11, reason: "const" };
+		const withoutCompaction: CachePrefixExemption = { rule: "wire-request", file: "src/w3.ts", line: 12, reason: "no-compact" };
+		const failures = await check(
+			JSON.stringify({
+				covers: [
+					cover(withLiteral, "test/fast.test.ts", "covers wire request with compaction prefix literal"),
+					cover(withConst, "test/fast.test.ts", "covers wire request with compaction prefix const"),
+					cover(withoutCompaction, "test/fast.test.ts", "covers the replaced prompt"),
+				],
+			}),
+			[withLiteral, withConst, withoutCompaction],
+		);
+		expect(failures).toEqual([
+			{
+				kind: "unverified-exempt",
+				exemption: withoutCompaction,
+				gap: { kind: "case-missing-compaction-prefix", suite: "test/fast.test.ts", case: "covers the replaced prompt" },
+			},
+		]);
 	});
 });

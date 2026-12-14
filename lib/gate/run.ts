@@ -41,6 +41,7 @@ const GATES: readonly GateName[] = [
 	"canonical-active-tools",
 	"no-dynamic-system-prompt",
 	"context-hook-audit",
+	"wire-request-audit",
 	"delta-channel-discipline",
 	"exempt-e2e-coverage",
 ];

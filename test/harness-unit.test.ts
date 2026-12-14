@@ -16,26 +16,40 @@ const TSC = path.join(import.meta.dir, "..", "node_modules", ".bin", "tsc");
 
 function anthropicBody(options: {
 	readonly system?: string;
+	readonly billingHeader?: string;
 	readonly tools?: readonly Record<string, unknown>[];
 	readonly messages: readonly Record<string, unknown>[];
+	readonly cacheControl?: Record<string, unknown>;
+	readonly thinking?: unknown;
+	readonly outputConfig?: unknown;
+	readonly serviceTier?: string;
+	readonly compaction?: Record<string, unknown>;
 }): string {
+	const cacheControl = options.cacheControl ?? CACHE;
+	const systemBlocks: Record<string, unknown>[] = [];
+	if (options.billingHeader !== undefined) systemBlocks.push({ type: "text", text: options.billingHeader });
+	systemBlocks.push(
+		{ type: "text", text: options.system ?? "You are omp. 缓存前缀A" },
+		{ type: "text", text: "<project-context>cwd</project-context>", cache_control: cacheControl },
+	);
 	return JSON.stringify({
 		model: "scenario-model",
 		stream: true,
-		system: [
-			{ type: "text", text: options.system ?? "You are omp. 缓存前缀A" },
-			{ type: "text", text: "<project-context>cwd</project-context>", cache_control: CACHE },
-		],
+		system: systemBlocks,
 		tools: options.tools ?? [
 			{ name: "read", description: "Read", input_schema: { type: "object", properties: { path: { type: "string" } } } },
 			{
 				name: "todo",
 				description: "Todo",
 				input_schema: { type: "object", properties: { add: { type: "array" } } },
-				cache_control: CACHE,
+				cache_control: cacheControl,
 			},
 		],
 		messages: options.messages,
+		...(options.thinking !== undefined ? { thinking: options.thinking } : {}),
+		...(options.outputConfig !== undefined ? { output_config: options.outputConfig } : {}),
+		...(options.serviceTier !== undefined ? { service_tier: options.serviceTier } : {}),
+		...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
 	});
 }
 
@@ -245,6 +259,19 @@ describe("wire codecs: outbound SSE", () => {
 		const chatError = await encoded("openai-completions", error);
 		expect(JSON.parse(chatError.body)).toMatchObject({ error: { message: "busy", type: "overloaded_error" } });
 		expect((await encoded("anthropic-messages", { kind: "emit_remote_compaction", replacementHistory: [] })).status).toBe(400);
+		expect((await encoded("openai-completions", { kind: "emit_anthropic_compaction", content: "sum" })).status).toBe(400);
+		expect((await encoded("openai-responses", { kind: "emit_anthropic_compaction", content: "sum" })).status).toBe(400);
+		const compact = await encoded("anthropic-messages", {
+			kind: "emit_anthropic_compaction",
+			content: "compact summary",
+			signature: "sig_1",
+		});
+		expect(compact.status).toBe(200);
+		const compactEvents = payloads(compact.body);
+		expect(compactEvents[1]).toMatchObject({
+			content_block: { type: "compaction", content: "compact summary", signature: "sig_1" },
+		});
+		expect(compactEvents.at(-2)).toMatchObject({ delta: { stop_reason: "compaction" } });
 	});
 });
 
@@ -357,6 +384,133 @@ describe("prefix oracle", () => {
 				actualSnippet: "child!",
 			},
 		]);
+	});
+
+	test("compaction-prefix accepts an aligned non-empty message prefix and tolerates billing-header changes, while catching TTL, thinking, outputConfig, serviceTier, promptCacheKey, empty and overflow drift", () => {
+		const longCache = { type: "ephemeral", ttl: "1h" };
+		const live = anthropic(
+			1,
+			anthropicBody({
+				billingHeader: "x-anthropic-billing-header: turn=1",
+				cacheControl: longCache,
+				thinking: { type: "adaptive" },
+				outputConfig: { effort: "high" },
+				serviceTier: "priority",
+				messages: TURN_ONE.map((message, index) =>
+					index === 2
+						? {
+								...message,
+								content: [{ type: "text", text: "tail", cache_control: longCache }],
+							}
+						: message,
+				),
+			}),
+		);
+		const alignedCompact = anthropic(
+			2,
+			anthropicBody({
+				billingHeader: "x-anthropic-billing-header: turn=2",
+				cacheControl: longCache,
+				thinking: { type: "adaptive" },
+				outputConfig: { effort: "high" },
+				serviceTier: "priority",
+				compaction: { type: "summarize" },
+				messages: TURN_ONE.slice(0, 2),
+			}),
+		);
+		expect(alignedCompact.isCompaction).toBe(true);
+		expect(matches({ kind: "isCompaction" }, alignedCompact)).toBe(true);
+		expect(checkPrefixTransition(live, alignedCompact, "compaction-prefix")).toBeUndefined();
+
+		const ttlDrift = anthropic(
+			2,
+			anthropicBody({
+				cacheControl: { type: "ephemeral" },
+				thinking: { type: "adaptive" },
+				outputConfig: { effort: "high" },
+				serviceTier: "priority",
+				compaction: { type: "summarize" },
+				messages: TURN_ONE.slice(0, 2),
+			}),
+		);
+		expect(checkPrefixTransition(live, ttlDrift, "compaction-prefix")).toMatchObject({ segment: "cacheTtls" });
+
+		const thinkingDrift = anthropic(
+			2,
+			anthropicBody({
+				cacheControl: longCache,
+				thinking: { type: "disabled" },
+				outputConfig: { effort: "high" },
+				serviceTier: "priority",
+				compaction: { type: "summarize" },
+				messages: TURN_ONE.slice(0, 2),
+			}),
+		);
+		expect(checkPrefixTransition(live, thinkingDrift, "compaction-prefix")).toMatchObject({ segment: "thinking" });
+
+		const effortDrift = anthropic(
+			2,
+			anthropicBody({
+				cacheControl: longCache,
+				thinking: { type: "adaptive" },
+				outputConfig: { effort: "medium" },
+				serviceTier: "priority",
+				compaction: { type: "summarize" },
+				messages: TURN_ONE.slice(0, 2),
+			}),
+		);
+		expect(checkPrefixTransition(live, effortDrift, "compaction-prefix")).toMatchObject({ segment: "outputConfig" });
+
+		const tierDrift = anthropic(
+			2,
+			anthropicBody({
+				cacheControl: longCache,
+				thinking: { type: "adaptive" },
+				outputConfig: { effort: "high" },
+				serviceTier: "auto",
+				compaction: { type: "summarize" },
+				messages: TURN_ONE.slice(0, 2),
+			}),
+		);
+		expect(checkPrefixTransition(live, tierDrift, "compaction-prefix")).toMatchObject({ segment: "serviceTier" });
+
+		const emptyCompact = anthropic(
+			2,
+			anthropicBody({
+				cacheControl: longCache,
+				thinking: { type: "adaptive" },
+				outputConfig: { effort: "high" },
+				serviceTier: "priority",
+				compaction: { type: "summarize" },
+				messages: [],
+			}),
+		);
+		expect(checkPrefixTransition(live, emptyCompact, "compaction-prefix")).toMatchObject({ segment: "messages.count" });
+
+		const rewrittenMsg = anthropic(
+			2,
+			anthropicBody({
+				cacheControl: longCache,
+				thinking: { type: "adaptive" },
+				outputConfig: { effort: "high" },
+				serviceTier: "priority",
+				compaction: { type: "summarize" },
+				messages: [{ role: "user", content: "tampered" }],
+			}),
+		);
+		expect(checkPrefixTransition(live, rewrittenMsg, "compaction-prefix")).toMatchObject({ segment: "messages[0]" });
+
+		const respLive = snapshotRequest(
+			"openai-responses",
+			0,
+			JSON.stringify({ model: "scenario-model", instructions: "sys", prompt_cache_key: "key-a", input: [{ role: "user", content: "hi" }] }),
+		);
+		const respKeyDrift = snapshotRequest(
+			"openai-responses",
+			1,
+			JSON.stringify({ model: "scenario-model", instructions: "sys", prompt_cache_key: "key-b", input: [{ role: "user", content: "hi" }] }),
+		);
+		expect(checkPrefixTransition(respLive, respKeyDrift, "compaction-prefix")).toMatchObject({ segment: "promptCacheKey" });
 	});
 });
 

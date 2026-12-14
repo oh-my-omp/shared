@@ -22,6 +22,7 @@ export type Predicate =
 			readonly contains?: string;
 	  }
 	| { readonly kind: "hasSystemReminder"; readonly source?: string }
+	| { readonly kind: "isCompaction" }
 	| { readonly kind: "containsText"; readonly text: string; readonly scope?: TextScope }
 	| { readonly kind: "all"; readonly of: readonly Predicate[] }
 	| { readonly kind: "any"; readonly of: readonly Predicate[] }
@@ -114,6 +115,8 @@ export function matches(predicate: Predicate, snapshot: WireRequestSnapshot): bo
 			const sources = reminderSources(snapshot);
 			return predicate.source === undefined ? sources.length > 0 : sources.includes(predicate.source);
 		}
+		case "isCompaction":
+			return snapshot.isCompaction;
 		case "containsText":
 			return messageTexts(snapshot, predicate.scope ?? "any").some((text) => text.includes(predicate.text));
 		case "all":
