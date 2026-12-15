@@ -23,6 +23,7 @@ import {
 } from "./model.ts";
 import { checkNativeRender } from "./render.ts";
 import { collectSources, deriveShape, ompEntries } from "./scope.ts";
+import { checkToolDescriptions } from "./tool-description.ts";
 import { checkToolEntry } from "./tool-entry.ts";
 import type { TsHost } from "./ts-project.ts";
 import { openTsHost } from "./ts-project.ts";
@@ -33,6 +34,7 @@ const GATES: readonly GateName[] = [
 	"cross-plugin-exports",
 	"host-internals",
 	"tool-entry",
+	"tool-description",
 	"extension-entries",
 	"cross-extension-imports",
 	"test-presence",
@@ -90,6 +92,7 @@ async function astGates(
 	}
 	if (sources.tests.length === 0) failures.push({ kind: "no-tests" });
 	failures.push(...(await checkToolEntry({ root, production, project })));
+	failures.push(...(await checkToolDescriptions({ root, production, project })));
 	failures.push(...(await checkHostInternals({ root, production, tests: sources.tests, project })));
 	failures.push(...(await checkChainedCasts({ root, production, project })));
 	failures.push(...(await checkNativeRender({ root, production, project })));

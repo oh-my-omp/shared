@@ -23,6 +23,7 @@ import {
 	isParenthesizedExpression,
 	isPropertyAccessExpression,
 	isSetAccessorDeclaration,
+	isShorthandPropertyAssignment,
 	isStringLiteral,
 	isTypeAliasDeclaration,
 	isTypeLiteralNode,
@@ -84,6 +85,7 @@ export type TsProject = {
 	hostOwners(expression: Node): Promise<readonly HostOwner[]>;
 	hostOwnersHiding(target: Node, name: string): Promise<readonly HostOwner[]>;
 	constInitializer(identifier: Node): Promise<Node | undefined>;
+	valueDeclaration(reference: Node): Promise<Node | undefined>;
 	hostModuleType(typeNode: Node): Promise<boolean>;
 	namespaceOrigin(identifier: Node): Promise<NamespaceOrigin | undefined>;
 	stringLiteralsOfType(typeNode: Node): Promise<readonly string[] | undefined>;
@@ -319,6 +321,18 @@ async function constInitializer(project: Project, identifier: Node): Promise<Nod
 	return isVariableDeclarationList(list) && list.flags & NodeFlags.Const ? declaration.initializer : undefined;
 }
 
+async function valueDeclaration(project: Project, reference: Node): Promise<Node | undefined> {
+	const checker = project.checker;
+	const target = isPropertyAccessExpression(reference) ? reference.name : reference;
+	const found = isShorthandPropertyAssignment(target)
+		? await checker.getShorthandAssignmentValueSymbol(target)
+		: await checker.getSymbolAtLocation(target);
+	if (found === undefined) return undefined;
+	const symbol = found.flags & SymbolFlags.Alias ? await checker.getAliasedSymbol(found) : found;
+	const handle = symbol.valueDeclaration ?? symbol.declarations[0];
+	return handle === undefined ? undefined : handle.resolve(project);
+}
+
 async function hostModuleType(checker: Checker, typeNode: Node): Promise<boolean> {
 	if (!isTypeNode(typeNode)) return false;
 	const type = await checker.getTypeFromTypeNode(typeNode);
@@ -526,6 +540,7 @@ function projectApi(project: Project): TsProject {
 		hostOwners: (expression) => hostOwners(project.checker, expression),
 		hostOwnersHiding: (target, name) => hostOwnersHiding(project.checker, target, name),
 		constInitializer: (identifier) => constInitializer(project, identifier),
+		valueDeclaration: (reference) => valueDeclaration(project, reference),
 		hostModuleType: (typeNode) => hostModuleType(project.checker, typeNode),
 		namespaceOrigin: (identifier) => namespaceOrigin(project, identifier),
 		stringLiteralsOfType: (typeNode) => stringLiteralsOfType(project.checker, typeNode),
