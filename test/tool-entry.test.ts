@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { z } from "@oh-my-pi/omptype/zod";
-import { omompTool, verbatim } from "../src/tool-entry.ts";
+import { descriptionProblems, omompTool, TOPIC_INDEX_HEADER, verbatim } from "../src/tool-entry.ts";
 
 interface CapturedCall {
 	params: unknown;
@@ -295,6 +295,87 @@ test("omompTool refuses parameters that are not an omptype schema", () => {
 	expect(() => omompTool({ name: "plain", parameters: jsonSchema, async execute() {} })).toThrow(
 		"omompTool(plain): parameters must be a schema created by @oh-my-pi/omptype",
 	);
+});
+
+describe("descriptionProblems", () => {
+	const index = [TOPIC_INDEX_HEADER, "- `help://t/a` — first", "- `help://t/b` — second"];
+
+	test("counts the body in code points and stops at 99", () => {
+		expect(descriptionProblems("t", "é".repeat(99))).toEqual([]);
+		expect(descriptionProblems("t", "é".repeat(100))).toEqual([{ kind: "body-too-long", length: 100 }]);
+	});
+
+	test("excludes a well-formed index from the body and checks every index line", () => {
+		expect(descriptionProblems("t", ["Short.", "", ...index].join("\n"))).toEqual([]);
+		expect(descriptionProblems("t", ["", ...index].join("\n"))).toEqual([{ kind: "empty-body" }]);
+		expect(descriptionProblems("t", ["Short.", ...index].join("\n"))).toEqual([{ kind: "malformed-index", text: TOPIC_INDEX_HEADER }]);
+		expect(descriptionProblems("t", ["Short.", "", TOPIC_INDEX_HEADER].join("\n"))).toEqual([
+			{ kind: "malformed-index", text: TOPIC_INDEX_HEADER },
+		]);
+		expect(descriptionProblems("t", ["Short.", "", ...index, "", "More."].join("\n"))).toEqual([
+			{ kind: "malformed-index", text: "" },
+			{ kind: "malformed-index", text: "More." },
+		]);
+		expect(descriptionProblems("t", ["Short.", "", TOPIC_INDEX_HEADER, "- `help://u/a` — elsewhere"].join("\n"))).toEqual([
+			{ kind: "foreign-topic", text: "- `help://u/a` — elsewhere" },
+		]);
+	});
+
+	test("an index under another header counts toward the body", () => {
+		expect(descriptionProblems("t", `Short.\n\nTopics:\n- \`help://t/a\` — ${"y".repeat(80)}`)).toEqual([
+			{ kind: "body-too-long", length: 113 },
+		]);
+	});
+
+	test("compares the listed topics with the declared ones in both directions", () => {
+		expect(descriptionProblems("t", ["Short.", "", ...index].join("\n"), ["b", "a"])).toEqual([]);
+		expect(descriptionProblems("t", ["Short.", "", ...index].join("\n"), ["a", "c"])).toEqual([
+			{ kind: "missing-topic", topic: "b" },
+			{ kind: "unlisted-topic", topic: "c" },
+		]);
+		expect(descriptionProblems("t", "Short.", ["a"])).toEqual([{ kind: "unlisted-topic", topic: "a" }]);
+	});
+});
+
+describe("omompTool description", () => {
+	const parameters = z.object({});
+	const execute = async () => ({ content: [] });
+
+	test("refuses a long body at registration and accepts a short body with a matching index", () => {
+		expect(() => omompTool({ name: "long", description: "x".repeat(100), parameters, execute })).toThrow(
+			"omompTool(long): the description body is 100 characters; keep it under 100",
+		);
+		const accepted = omompTool({
+			name: "t",
+			description: ["Short.", "", TOPIC_INDEX_HEADER, "- `help://t/a` — first"].join("\n"),
+			docTopics: () => ({ a: "# A" }),
+			parameters,
+			execute,
+		});
+		expect(accepted.description).toContain("Short.");
+	});
+
+	test("refuses topics the index and docTopics disagree on", () => {
+		expect(() => omompTool({ name: "t", description: "Short.", docTopics: () => ({ a: "# A" }), parameters, execute })).toThrow(
+			"docTopics() has the topic 'a', and the description's index does not list help://t/a",
+		);
+	});
+
+	test("checks a description getter on every read and leaves definitions without a description alone", () => {
+		let text = "Short.";
+		const wrapped = omompTool({
+			name: "g",
+			get description() {
+				return text;
+			},
+			parameters,
+			execute,
+		});
+		expect(wrapped.description).toBe("Short.");
+		text = "y".repeat(120);
+		expect(() => wrapped.description).toThrow("omompTool(g): the description body is 120 characters");
+		expect(() => omompTool({ name: "internal", parameters, execute })).not.toThrow();
+	});
 });
 
 describe("verbatim", () => {

@@ -1,3 +1,5 @@
+import { describeDescriptionProblem, type ToolDescriptionProblem } from "../../src/tool-entry.ts";
+
 export type Shape =
 	| { readonly kind: "plugin-single"; readonly entries: readonly [string] }
 	| { readonly kind: "plugin-multi"; readonly entries: readonly string[] }
@@ -116,6 +118,13 @@ export type GateFailure =
 			readonly reason: ToolEntryReason;
 			readonly text: string;
 	  }
+	| {
+			readonly kind: "tool-description";
+			readonly file: string;
+			readonly line: number;
+			readonly tool: string;
+			readonly problem: ToolDescriptionProblem;
+	  }
 	| { readonly kind: "unverified-exempt"; readonly exemption: CachePrefixExemption; readonly gap: CoverageGap }
 	| { readonly kind: "orphan-exempt-coverage"; readonly cover: ExemptCoverage }
 	| { readonly kind: "invalid-exempt-coverage"; readonly reason: string };
@@ -153,6 +162,7 @@ export type GateName =
 	| "cross-plugin-exports"
 	| "host-internals"
 	| "tool-entry"
+	| "tool-description"
 	| "extension-entries"
 	| "cross-extension-imports"
 	| "test-presence"
@@ -223,6 +233,7 @@ export function stageOf(failure: Failure): Stage {
 		case "host-internals-outside-boundary":
 		case "host-internals-unprobed":
 		case "tool-entry-bypass":
+		case "tool-description":
 		case "unverified-exempt":
 		case "orphan-exempt-coverage":
 		case "invalid-exempt-coverage":
@@ -284,6 +295,8 @@ export function describeFailure(failure: Failure): string {
 			return `${failure.file}:${failure.line}: host-internals-unprobed: '${failure.text}' ${REACH_TEXT[failure.reach]} in a host boundary module, and the repository has no host-*.test.ts probe test`;
 		case "tool-entry-bypass":
 			return `${failure.file}:${failure.line}: tool-entry-bypass: '${failure.text}' hands a tool definition to the host through ${failure.construction} without the shared registration entry: ${TOOL_ENTRY_TEXT[failure.reason]} (src/tool-entry.ts)`;
+		case "tool-description":
+			return `${failure.file}:${failure.line}: tool-description: ${failure.tool}: ${describeDescriptionProblem(failure.tool, failure.problem)}`;
 		case "entry-missing":
 			return `omp.extensions entry ${failure.entry} does not exist`;
 		case "entry-not-factory":

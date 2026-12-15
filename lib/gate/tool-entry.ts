@@ -76,7 +76,7 @@ function fail(site: Site, construction: ToolEntryConstruction, reason: ToolEntry
 	site.failures.push({ kind: "tool-entry-bypass", file: site.file, line: lineOf(at), construction, reason, text });
 }
 
-async function isEntryCall(project: TsProject, node: Node | undefined): Promise<boolean> {
+export async function isEntryCall(project: TsProject, node: Node | undefined): Promise<boolean> {
 	if (node === undefined) return false;
 	const call = skipParentheses(node);
 	if (!isCallExpression(call)) return false;
