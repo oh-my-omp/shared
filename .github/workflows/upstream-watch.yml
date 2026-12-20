@@ -35,7 +35,7 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           names="$(gh api --paginate 'orgs/oh-my-omp/repos?type=all&per_page=100' \
-            --jq '.[] | select((.archived | not) and (.disabled | not) and .name != ".github" and .name != "omomp-site") | .name')"
+            --jq '.[] | select((.archived | not) and (.disabled | not) and .name != ".github") | .name')"
           matrix="$(printf '%s\n' "$names" | jq -Rcs '{repository: (split("\n") | map(select(. != "")) | sort)}')"
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
