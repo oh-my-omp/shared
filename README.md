@@ -105,6 +105,10 @@ The tag decides what is published, not a section's position in the file. A merge
 - **Only extra top-level list items:** the section is restored to the tag's text. Each extra item moves to the same `###` category of `## [Unreleased]`, which is created at the end when it is missing. The items then count in this release's version bump and notes.
 - **Any other difference:** a tag line changed or removed, an extra line that is not a top-level list item (including a new `###` heading or a continuation line), or a changed heading. The run fails with `failed:`, naming the `## [X.Y.Z]` section, the tag `vX.Y.Z` and the differing lines.
 
+#### Required checks
+
+The release commit cannot carry a passing check when it is pushed, so the `main` ruleset lets the App that pushes it through. The run keeps the rule itself: with `--github-release`, and only when there is something to release, it reads the status checks the ruleset requires on `main` and fails with `failed:` unless each one passed on the commit being released, naming the ones that did not and their state. A repository whose `main` requires no check is released as it is.
+
 ### Missing Releases
 
 After the published-section check and before deciding, a run checks the current version `V` of `<package-dir>/package.json`. If the tag `vV` is on the remote but has no GitHub Release, the run backfills the Release from the restored changelog's `## [V]` section. The backfill pushes nothing.
@@ -142,11 +146,18 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/create-github-app-token@main
+        id: app
+        with:
+          app-id: ${{ secrets.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-contents: write
       - uses: actions/checkout@main
         with:
           ref: main
           fetch-depth: 0
           path: repository
+          token: ${{ steps.app.outputs.token }}
       - uses: actions/checkout@main
         with:
           repository: oh-my-omp/shared
@@ -171,7 +182,7 @@ jobs:
 | `--version-files` | empty | Further files that carry the version, relative to the repository root and separated by whitespace. In a `.json` file the version is the top-level `version`. A file named `package-lock.json` also carries `packages[""].version`. In a `.toml` file the version is the top-level `version = "X.Y.Z"` line. Any other extension fails the run. Only the version values change. |
 | `--changelog` | empty | Changelog path relative to the repository root. When empty, the run uses `omomp.changelog` from the declaration, resolved against `--package-dir`. When set, the run reads and writes this file instead, but the declaration must still exist. |
 | `--remote` | `origin` | The remote the run reads tags from and pushes to. |
-| `--github-release` | none | `<owner>/<repo>` whose GitHub Release the run creates or backfills. Without it the run creates no Release. |
+| `--github-release` | none | `<owner>/<repo>` whose required checks the run reads and whose GitHub Release it creates or backfills. Without it the run reads no checks and creates no Release. |
 
 ### Running it locally
 

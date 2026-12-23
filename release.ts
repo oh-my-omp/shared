@@ -382,6 +382,36 @@ function backfillRelease(options: Options, repo: string, version: string, change
 	console.log(`omomp-release: backfilled the GitHub Release ${tag}`);
 }
 
+const PASSING: readonly string[] = ["success", "neutral", "skipped"];
+
+function ghLines(path: string, jq: string): string[] {
+	const result = run(["gh", "api", "--paginate", path, "--jq", jq]);
+	if (!result.ok) fail(`gh api ${path}: ${result.stderr.trim()}`);
+	return result.stdout.split("\n").filter((line) => line !== "");
+}
+
+function requireGreenMain(repo: string): void {
+	const required = ghLines(
+		`repos/${repo}/rules/branches/main`,
+		'.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context',
+	);
+	if (required.length === 0) return;
+	const head = git("rev-parse", "HEAD");
+	const states = new Map(
+		ghLines(`repos/${repo}/commits/${head}/check-runs?per_page=100`, ".check_runs[] | [.name, .conclusion // .status] | @tsv").map(
+			(line) => {
+				const [name = "", state = ""] = line.split("\t");
+				return [name, state] as const;
+			},
+		),
+	);
+	const unmet = required.flatMap((name) => {
+		const state = states.get(name) ?? "not run";
+		return PASSING.includes(state) ? [] : [`${name} (${state})`];
+	});
+	if (unmet.length > 0) fail(`main at ${head.slice(0, 7)} does not pass its required checks: ${unmet.join(", ")}`);
+}
+
 function release(options: Options): Outcome {
 	const pkgPath = join(options.packageDir, "package.json");
 	if (!existsSync(pkgPath)) fail(`${pkgPath} does not exist`);
@@ -401,6 +431,7 @@ function release(options: Options): Outcome {
 	const body = trimBlank(changelog.lines.slice(changelog.unreleasedStart + 1, changelog.unreleasedEnd));
 	const bump = bumpFor(body);
 	if (bump === undefined) return { kind: "nothing-to-release" };
+	if (options.githubRepo !== undefined) requireGreenMain(options.githubRepo);
 	const version = bumpVersion(currentVersion, bump).join(".");
 	const tag = `v${version}`;
 
