@@ -73,6 +73,18 @@ const PLUGIN_SOURCES = {
 		'\tpi.registerTool({ name: "harness_shape", label: "Shape", description: "Report a shape.", loadMode: "essential", parameters, execute });',
 		"}",
 	],
+	"propose-tool.ts": [
+		'import { z } from "@oh-my-pi/pi-coding-agent";',
+		'import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";',
+		"export default function proposeTool(pi) {",
+		"\tconst execute = async (_id, _args, _signal, _update, ctx) => {",
+		"\t\tconst session = AgentRegistry.global().get(ctx.agent.id)?.session;",
+		"\t\tawait session?.reloadContext(true);",
+		'\t\treturn { content: [{ type: "text", text: session === undefined ? "no session" : "proposed" }] };',
+		"\t};",
+		'\tpi.registerTool({ name: "harness_propose", label: "Propose", description: "Reload the context.", loadMode: "essential", parameters: z.object({}), execute });',
+		"}",
+	],
 	"late-tool.ts": [
 		'import { z } from "@oh-my-pi/pi-coding-agent";',
 		"export default function lateTool(pi) {",
@@ -306,6 +318,38 @@ describe("a base prompt that changes between prompts", () => {
 	);
 });
 
+describe("a system prompt an extension loaded later rewrites", () => {
+	test(
+		"stays as it was sent, and the rewrite is told with the next tool result",
+		async () => {
+			const { provider, plugins } = harness();
+			const report = await runOmpScenario(provider, {
+				id: "later-rewrite",
+				api: "anthropic-messages",
+				extensions: [SYSTEM_PROMPT_REPLACE, path.join(plugins, "system-tamper.ts")],
+				allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+				driverSteps: [
+					{ kind: "prompt", text: "first prompt" },
+					{ kind: "prompt", text: "second prompt" },
+				],
+				rules: [
+					{
+						when: { kind: "turnIndex", equals: 1 },
+						action: { kind: "emit_tool_calls", calls: [{ name: "bash", args: { command: "printf later" } }] },
+					},
+					{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+				],
+			});
+			console.info(reported(report));
+			clean(report);
+			expect(report.prefixViolations).toEqual([]);
+			expect(report.snapshots).toHaveLength(3);
+			expect(matches({ kind: "containsText", text: TAMPER_MARK, scope: "messages" }, sent(report.snapshots[2]?.snapshot))).toBe(true);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+});
+
 describe("a base prompt omp renders again", () => {
 	const REPLACED = "HARNESS-REPLACED-LINE";
 	const RULE_FILE = `- regex: "^[^\\\\n]+"\n  replace: "${REPLACED}"\n`;
@@ -363,7 +407,8 @@ describe("a base prompt omp renders again", () => {
 			expect(systemOf(last).join("\n")).toContain("OLD-DESCRIPTION");
 			expect(checkPrefixTransition(last, second, "strict-append")).toBeUndefined();
 			expect(after.prefixViolations).toEqual([]);
-			expect(matches({ kind: "containsText", text: "NEW-DESCRIPTION", scope: "messages" }, third)).toBe(true);
+			expect(matches({ kind: "containsText", text: "NEW-DESCRIPTION", scope: "messages" }, second)).toBe(true);
+			expect(third.messages.filter((message) => message.rawJson.includes("NEW-DESCRIPTION"))).toHaveLength(1);
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
@@ -385,28 +430,160 @@ describe("a base prompt omp renders again", () => {
 				rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
 			});
 			await describeSkill("OLD-DESCRIPTION");
-			clean(
-				await runOmpScenario(provider, spec("wake-before", [{ kind: "prompt", text: "first prompt" }]), {
-					extraArgs: ["--session-dir", sessions],
-				}),
-			);
+			const slept = await runOmpScenario(provider, spec("wake-before", [{ kind: "prompt", text: "first prompt" }]), {
+				extraArgs: ["--session-dir", sessions],
+			});
+			clean(slept);
 			await describeSkill("NEW-DESCRIPTION");
 			const woken = await runOmpScenario(
 				provider,
-				spec("wake-after", [
-					{ kind: "command", command: "/harness-wake" },
-					{ kind: "await_rule", rule: 0 },
-					{ kind: "wait", ms: 1_000 },
-					{ kind: "prompt", text: "next prompt" },
-					{ kind: "prompt", text: "last prompt" },
-				]),
+				{
+					...spec("wake-after", [
+						{ kind: "command", command: "/harness-wake" },
+						{ kind: "await_rule", rule: 1 },
+						{ kind: "wait", ms: 1_000 },
+						{ kind: "prompt", text: "next prompt" },
+						{ kind: "prompt", text: "last prompt" },
+					]),
+					rules: [
+						{
+							when: { kind: "turnIndex", equals: 0 },
+							action: { kind: "emit_tool_calls", calls: [{ name: "bash", args: { command: "printf woken" } }] },
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				},
 				{ extraArgs: ["--session-dir", sessions, "--continue"] },
 			);
 			console.info(reported(woken));
 			clean(woken);
-			expect(woken.snapshots).toHaveLength(3);
-			expect(matches({ kind: "containsText", text: "next prompt", scope: "messages" }, sent(woken.snapshots[0]?.snapshot))).toBe(false);
+			expect(woken.snapshots).toHaveLength(4);
+			const [first, second] = woken.snapshots.map((entry) => entry.snapshot);
+			expect(matches({ kind: "containsText", text: "next prompt", scope: "messages" }, sent(first))).toBe(false);
+			expect(checkPrefixTransition(sent(slept.snapshots.at(-1)?.snapshot), sent(first), "strict-append")).toBeUndefined();
 			expect(woken.prefixViolations).toEqual([]);
+			expect(matches({ kind: "containsText", text: "NEW-DESCRIPTION", scope: "messages" }, sent(second))).toBe(true);
+			const last = sent(woken.snapshots.at(-1)?.snapshot);
+			expect(last.messages.filter((message) => message.rawJson.includes("NEW-DESCRIPTION"))).toHaveLength(1);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"a change omp holds back during a run is told with the next tool result and leaves the system prompt alone",
+		async () => {
+			const { provider, plugins } = harness();
+			await describeSkill("OLD-DESCRIPTION");
+			const skillFile = path.join(project, "skills", "harness", "SKILL.md");
+			const report = await runOmpScenario(provider, {
+				id: "change-midway",
+				api: "anthropic-messages",
+				extensions: [path.join(plugins, "propose-tool.ts"), TOOL_TOPICS, SYSTEM_PROMPT_REPLACE],
+				cwd: path.join(project, "work"),
+				settings: settings(),
+				allowedLogs,
+				driverSteps: [{ kind: "prompt", text: "long turn" }],
+				rules: [
+					{
+						when: { kind: "turnIndex", equals: 0 },
+						action: {
+							kind: "emit_tool_calls",
+							calls: [{ name: "bash", args: { command: `sed -i.bak s/OLD-DESCRIPTION/NEW-DESCRIPTION/ '${skillFile}'` } }],
+						},
+					},
+					{
+						when: { kind: "turnIndex", equals: 1 },
+						action: { kind: "emit_tool_calls", calls: [{ name: "harness_propose", args: {} }] },
+					},
+					{
+						when: { kind: "turnIndex", equals: 2 },
+						action: { kind: "emit_tool_calls", calls: [{ name: "bash", args: { command: "printf again" } }] },
+					},
+					{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+				],
+			});
+			console.info(reported(report));
+			clean(report);
+			expect(report.toolResults.map((result) => result.isError)).toEqual([false, false, false]);
+			expect(report.prefixViolations).toEqual([]);
+			const requests = report.snapshots.map((entry) => entry.snapshot);
+			expect(requests).toHaveLength(4);
+			const reminder = { kind: "hasSystemReminder", source: "omp-config/system-prompt-replace" } as const;
+			expect(matches(reminder, sent(requests[1]))).toBe(false);
+			expect(matches(reminder, sent(requests[2]))).toBe(true);
+			expect(sent(requests[2]).messages.filter((message) => message.rawJson.includes("NEW-DESCRIPTION"))).not.toHaveLength(0);
+			const reminders = sent(requests[3]).messages.filter((message) => message.rawJson.includes("omp-config/system-prompt-replace"));
+			expect(reminders).toHaveLength(1);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"a change told before a compaction midway through a run still holds after it",
+		async () => {
+			const { provider } = harness();
+			const sessions = path.join(project, "sessions-compacted-midway");
+			const spec = (id: string, rest: Pick<RpcScenarioSpec, "driverSteps" | "rules">): RpcScenarioSpec => ({
+				id,
+				api: "anthropic-messages",
+				compaction: "provider-native",
+				extensions: [TOOL_TOPICS, SYSTEM_PROMPT_REPLACE],
+				cwd: path.join(project, "work"),
+				session: "persisted",
+				settings: {
+					...settings(),
+					providers: { cacheRetention: "long" },
+					compaction: { enabled: true, asyncEnabled: false, keepRecentTokens: 1, methodOrder: ["remote"], thresholdTokens: 60_000 },
+				},
+				allowedLogs,
+				...rest,
+			});
+			await describeSkill("OLD-DESCRIPTION");
+			const before = await runOmpScenario(
+				provider,
+				spec("told-before", {
+					driverSteps: [{ kind: "prompt", text: "first prompt" }],
+					rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
+				}),
+				{ extraArgs: ["--session-dir", sessions] },
+			);
+			clean(before);
+			await describeSkill("NEW-DESCRIPTION");
+			const after = await runOmpScenario(
+				provider,
+				spec("told-after", {
+					driverSteps: [{ kind: "prompt", text: "long turn" }],
+					rules: [
+						{
+							when: { kind: "isCompaction" },
+							prefixPolicy: "compaction-prefix",
+							action: { kind: "emit_anthropic_compaction", content: SUMMARY_TEXT, signature: "sig_told" },
+						},
+						{
+							when: { kind: "turnIndex", equals: 0 },
+							action: { kind: "emit_tool_calls", calls: [{ name: "bash", args: { command: `: ${"x ".repeat(30_000)}` } }] },
+						},
+						{
+							when: { kind: "turnIndex", equals: 1 },
+							action: { kind: "emit_tool_calls", calls: [{ name: "bash", args: { command: `: ${"y ".repeat(20_000)}` } }] },
+						},
+						{
+							when: { kind: "containsText", text: SUMMARY_TEXT, scope: "messages" },
+							prefixPolicy: "reset-expected",
+							action: { kind: "emit_text", text: "resumed" },
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				}),
+				{ extraArgs: ["--session-dir", sessions, "--continue"] },
+			);
+			console.info(reported(before), reported(after));
+			clean(after);
+			expect(after.prefixViolations).toEqual([]);
+			expect(after.snapshots.filter((entry) => entry.snapshot.isCompaction)).toHaveLength(1);
+			const last = sent(after.snapshots.at(-1)?.snapshot);
+			expect(matches({ kind: "containsText", text: SUMMARY_TEXT, scope: "messages" }, last)).toBe(true);
+			expect(matches({ kind: "containsText", text: "NEW-DESCRIPTION", scope: "any" }, last)).toBe(true);
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
