@@ -121,20 +121,25 @@ const FILES: Readonly<Record<string, string>> = {
 		'\tpi.on("before_agent_start", (): BeforeAgentStartEventResult | undefined => undefined);',
 		'\tpi.on("before_agent_start", () => undefined);',
 		"\t// CACHE-PREFIX-EXEMPT(system-prompt): replaces the base prompt once per lifecycle",
-		'\tpi.on("before_agent_start", () => ({ systemPrompt: ["exempt-call"] }));',
-		'\tpi.on("before_agent_start", async () => {',
-		"\t\t// CACHE-PREFIX-EXEMPT(system-prompt): restores the frozen replica prompt",
-		'\t\treturn { systemPrompt: ["exempt-return"] };',
-		"\t});",
-		'\tpi.on("before_agent_start", () => ({ systemPrompt: ["wrong-rule"] })); // CACHE-PREFIX-EXEMPT(context-mutation): wrong rule',
-		"\t// CACHE-PREFIX-EXEMPT(system-prompt):",
-		'\tpi.on("before_agent_start", () => ({ systemPrompt: ["empty-reason"] }));',
+		'\tpi.on("before_agent_start", () => ({ systemPrompt: ["marked-hook"] }));',
 		"\tconst { on } = pi;",
 		'\ton("before_agent_start", () => ({ systemPrompt: ["destructured"] }));',
 		"}",
 		"export function replace(agent: { setSystemPrompt(value: string[]): void }): void {",
 		'\tagent.setSystemPrompt(["unmarked"]);',
 		'\tagent.setSystemPrompt(["marked"]); // CACHE-PREFIX-EXEMPT(system-prompt): replica prompt restored verbatim',
+		"}",
+		"export function declare(agent: { setWireTools(value: string[]): void }): void {",
+		'\tagent.setWireTools(["wire"]);',
+		"}",
+	].join("\n"),
+	"src/omomp-shared/request-head.ts": [
+		'import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";',
+		"type Agent = { setSystemPrompt(value: string[]): void; setWireTools(value: string[]): void };",
+		"export function attach(pi: ExtensionAPI, agent: Agent): void {",
+		'\tpi.on("before_agent_start", () => ({ systemPrompt: ["home"] }));',
+		'\tagent.setSystemPrompt(["home"]);',
+		'\tagent.setWireTools(["home"]);',
 		"}",
 	].join("\n"),
 	"src/context.ts": [
@@ -269,6 +274,7 @@ const CACHE_PREFIX_KINDS: Readonly<Record<string, true>> = {
 	"unordered-active-tools": true,
 	"dynamic-system-prompt": true,
 	"direct-set-system-prompt": true,
+	"direct-set-wire-tools": true,
 	"unexempted-context-hook": true,
 	"unexempted-wire-request-override": true,
 	"unpaired-stream-override": true,
@@ -330,20 +336,20 @@ describe("canonical-active-tools gate", () => {
 	});
 });
 
-describe("no-dynamic-system-prompt gate", () => {
-	test("fails before_agent_start handlers whose return type, awaited and split into union members, carries systemPrompt", () => {
+describe("request-head gate", () => {
+	test("fails every before_agent_start handler whose return type, awaited and split into union members, carries systemPrompt, even when marked", () => {
 		expect(sites("dynamic-system-prompt")).toEqual([
 			at("src/prompt.ts", '["literal"]'),
 			at("src/prompt.ts", '["union"]'),
 			at("src/prompt.ts", "BeforeAgentStartEventResult | undefined =>"),
-			at("src/prompt.ts", '["wrong-rule"]'),
-			at("src/prompt.ts", '["empty-reason"]'),
+			at("src/prompt.ts", '["marked-hook"]'),
 			at("src/prompt.ts", '["destructured"]'),
 		]);
 	});
 
-	test("fails unmarked setSystemPrompt calls", () => {
-		expect(sites("direct-set-system-prompt")).toEqual([at("src/prompt.ts", '["unmarked"]')]);
+	test("fails every setSystemPrompt and setWireTools call outside the request head, even when marked", () => {
+		expect(sites("direct-set-system-prompt")).toEqual([at("src/prompt.ts", '["unmarked"]'), at("src/prompt.ts", '["marked"]')]);
+		expect(sites("direct-set-wire-tools")).toEqual([at("src/prompt.ts", '["wire"]')]);
 	});
 });
 
@@ -449,24 +455,6 @@ describe("cache-prefix summary", () => {
 				reason: "inserts the handoff after the compaction summary only",
 			},
 			{
-				rule: "system-prompt",
-				file: "src/prompt.ts",
-				line: Number(at("src/prompt.ts", '["exempt-call"]').split(":")[1]),
-				reason: "replaces the base prompt once per lifecycle",
-			},
-			{
-				rule: "system-prompt",
-				file: "src/prompt.ts",
-				line: Number(at("src/prompt.ts", '["exempt-return"]').split(":")[1]),
-				reason: "restores the frozen replica prompt",
-			},
-			{
-				rule: "system-prompt",
-				file: "src/prompt.ts",
-				line: Number(at("src/prompt.ts", '["marked"]').split(":")[1]),
-				reason: "replica prompt restored verbatim",
-			},
-			{
 				rule: "wire-request",
 				file: "src/wire-paired.ts",
 				line: Number(at("src/wire-paired.ts", "agent.streamFn = origStream").split(":")[1]),
@@ -502,7 +490,7 @@ describe("cache-prefix summary", () => {
 	test("writes exemptions into the rendered summary and the summary JSON", () => {
 		const summary = gated();
 		expect(renderSummary(summary)).toContain(
-			`  exempt system-prompt: ${at("src/prompt.ts", '["marked"]')}: replica prompt restored verbatim`,
+			`  exempt wire-request: ${at("src/wire-unpaired.ts", "picked.streamFn = orig")}: marked but still missing buildSideRequestContext pairing`,
 		);
 		const written: { readonly exemptions: readonly unknown[] } = JSON.parse(summaryJson(summary));
 		expect(written.exemptions).toEqual([...summary.exemptions]);

@@ -23,11 +23,11 @@ const SUITES: Readonly<Record<string, string>> = {
 	"test/plain.test.ts": ['import { test } from "bun:test";', 'test("covers the context hook", () => {});'].join("\n"),
 };
 
-const covered: CachePrefixExemption = { rule: "system-prompt", file: "src/a.ts", line: 3, reason: "covered" };
+const covered: CachePrefixExemption = { rule: "context-mutation", file: "src/a.ts", line: 3, reason: "covered" };
 const plain: CachePrefixExemption = { rule: "context-mutation", file: "src/b.ts", line: 4, reason: "plain" };
-const unlisted: CachePrefixExemption = { rule: "system-prompt", file: "src/c.ts", line: 5, reason: "unlisted" };
-const wrongCase: CachePrefixExemption = { rule: "system-prompt", file: "src/d.ts", line: 6, reason: "wrong case" };
-const goneSuite: CachePrefixExemption = { rule: "system-prompt", file: "src/e.ts", line: 7, reason: "gone suite" };
+const unlisted: CachePrefixExemption = { rule: "context-mutation", file: "src/c.ts", line: 5, reason: "unlisted" };
+const wrongCase: CachePrefixExemption = { rule: "context-mutation", file: "src/d.ts", line: 6, reason: "wrong case" };
+const goneSuite: CachePrefixExemption = { rule: "context-mutation", file: "src/e.ts", line: 7, reason: "gone suite" };
 
 const cover = (exemption: CachePrefixExemption, sharedSuite: string, name: string): ExemptCoverage => ({
 	file: exemption.file,

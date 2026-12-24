@@ -17,7 +17,7 @@ type Suite =
 	| { readonly kind: "not-fast-e2e" }
 	| { readonly kind: "fast-e2e"; readonly cases: ReadonlySet<string>; readonly compactionPrefixCases: ReadonlySet<string> };
 
-const RULE: ZodLikeSchema<CachePrefixRule> = z.enum(["system-prompt", "context-mutation", "wire-request"]);
+const RULE: ZodLikeSchema<CachePrefixRule> = z.enum(["context-mutation", "wire-request"]);
 
 const COVERAGE: ZodLikeSchema<{ readonly covers: readonly ExemptCoverage[] }> = z.object({
 	covers: z.array(z.object({ file: z.string(), rule: RULE, reason: z.string(), sharedSuite: z.string(), case: z.string() })),

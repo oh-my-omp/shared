@@ -56,6 +56,7 @@ type ScenarioBase = {
 	readonly rules: readonly ScenarioRule[];
 	readonly settings?: Readonly<Record<string, unknown>>;
 	readonly compaction?: "local" | "provider-native";
+	readonly modelId?: string;
 	readonly pluginSettings?: PluginSettings;
 	readonly allowedLogs?: readonly RegExp[];
 	readonly stepTimeoutMs?: number;

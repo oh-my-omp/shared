@@ -82,7 +82,7 @@ type Channel = {
 	wait(test: (frame: RpcFrame) => boolean, timeoutMs: number): Promise<RpcFrame | undefined>;
 };
 
-function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provider-native"): string {
+function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provider-native", modelId: string): string {
 	const anthropicNative = compaction === "provider-native" && api === "anthropic-messages";
 	const responsesNative = compaction === "provider-native" && api === "openai-responses";
 	return `${JSON.stringify(
@@ -95,7 +95,7 @@ function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provid
 					authHeader: false,
 					models: [
 						{
-							id: HARNESS_MODEL_ID,
+							id: modelId,
 							name: "Harness Scenario Model",
 							reasoning: anthropicNative,
 							input: ["text"],
@@ -134,7 +134,10 @@ function modelsYaml(baseUrl: string, api: WireApi, compaction: "local" | "provid
 export async function prepareAgentDir(provider: HarnessProvider, spec: ScenarioSpec): Promise<string> {
 	const agentDir = await mkdtemp(path.join(TEMP_ROOT, `omomp-harness-${spec.id}-`));
 	const compactionMode = spec.compaction ?? "local";
-	await writeFile(path.join(agentDir, "models.yml"), modelsYaml(provider.baseUrl(spec.id, spec.api), spec.api, compactionMode));
+	await writeFile(
+		path.join(agentDir, "models.yml"),
+		modelsYaml(provider.baseUrl(spec.id, spec.api), spec.api, compactionMode, spec.modelId ?? HARNESS_MODEL_ID),
+	);
 	const specCompaction = isRecord(spec.settings?.compaction) ? spec.settings.compaction : {};
 	const config = {
 		skills: { enabled: false },
@@ -397,7 +400,7 @@ function ompArgs(spec: ScenarioSpec, options: RunOptions): string[] {
 		"--no-title",
 		...sessionArgs(spec.session ?? "ephemeral"),
 		"--model",
-		`${HARNESS_PROVIDER}/${HARNESS_MODEL_ID}`,
+		`${HARNESS_PROVIDER}/${spec.modelId ?? HARNESS_MODEL_ID}`,
 		...(options.extraArgs ?? []),
 	];
 }
