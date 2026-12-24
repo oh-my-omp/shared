@@ -250,7 +250,7 @@ const REACH_TEXT: Readonly<Record<HostReach, string>> = {
 };
 
 const TOOL_ENTRY_TEXT: Readonly<Record<ToolEntryReason, string>> = {
-	"argument-not-wrapped": "the registerTool argument is not a direct omompTool(...) call",
+	"argument-not-wrapped": "the registerTool argument is not a direct omompTool(...) or nativeToolIncrement(...) call",
 	"method-taken":
 		"the host registerTool method is taken as a value, so the definition it receives cannot be checked; call pi.registerTool(omompTool(...)) directly",
 	"not-array-literal": "the customTools value is not an array literal",

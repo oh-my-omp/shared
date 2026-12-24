@@ -182,7 +182,7 @@ jobs:
           export PATH="$PWD/node_modules/.bin:$PATH"
           {
             echo "omp: $(command -v omp) $(omp --version)"
-            bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-trace-replay-omp.test.ts test/harness-terminal-e2e.test.ts test/harness-discovery-e2e.test.ts test/harness-session-topics-e2e.test.ts
+            bun test test/harness-e2e.test.ts test/harness-exempt-e2e.test.ts test/harness-trace-replay-omp.test.ts test/harness-terminal-e2e.test.ts test/harness-discovery-e2e.test.ts test/harness-session-topics-e2e.test.ts test/harness-native-increment-e2e.test.ts
           } 2>&1 | tee "$LOGS/e2e.log"
 
       - name: Report into oh-my-omp/omp-config (scope trace-e2e)

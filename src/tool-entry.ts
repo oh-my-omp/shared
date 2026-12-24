@@ -1,5 +1,6 @@
 import type { EmbeddableSchema, IR } from "@oh-my-pi/omptype";
 import { validateToolArguments } from "@oh-my-pi/pi-ai";
+import type { AgentSession, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 
 type ObjectIR = Extract<IR, { k: "object" }>;
 type ArrayIR = Extract<IR, { k: "array" }>;
@@ -409,6 +410,11 @@ export function describeDescriptionProblem(tool: string, problem: ToolDescriptio
 	}
 }
 
+interface DescribedTool {
+	readonly name: string;
+	readonly docTopics?: unknown;
+}
+
 interface OmompToolDefinitionShape {
 	name: string;
 	parameters: unknown;
@@ -422,7 +428,7 @@ function topicsOf(definition: object): readonly string[] {
 	return typeof topics === "object" && topics !== null ? Object.keys(topics) : [];
 }
 
-function checkedDescription(definition: OmompToolDefinitionShape, description: unknown): unknown {
+function checkedDescription(definition: DescribedTool, description: unknown): unknown {
 	if (typeof description !== "string") return description;
 	const problems = descriptionProblems(definition.name, description, topicsOf(definition));
 	if (problems.length > 0) {
@@ -433,10 +439,7 @@ function checkedDescription(definition: OmompToolDefinitionShape, description: u
 	return description;
 }
 
-function descriptionDescriptor(
-	definition: OmompToolDefinitionShape,
-	declared: PropertyDescriptor | undefined,
-): PropertyDescriptor | undefined {
+function descriptionDescriptor(definition: DescribedTool, declared: PropertyDescriptor | undefined): PropertyDescriptor | undefined {
 	if (declared === undefined) return undefined;
 	if ("value" in declared) {
 		checkedDescription(definition, declared.value);
@@ -457,6 +460,133 @@ function schemaOf(name: string, parameters: unknown): EmbeddableSchema {
 		throw new Error(`omompTool(${name}): parameters must be a schema created by @oh-my-pi/omptype`);
 	}
 	return parameters;
+}
+
+type ToolSource = Pick<AgentSession, "getToolByName">;
+
+type ToolParameters = ToolDefinition["parameters"];
+
+type ExecuteTool = ToolDefinition<ToolParameters, unknown>["execute"];
+
+export type NativeToolIncrement<P extends ToolParameters = ToolParameters> = Partial<Omit<ToolDefinition<P>, "name">> & {
+	docTopics?(): Readonly<Record<string, string>>;
+	formatApprovalDetails?(args: unknown): string | string[] | undefined;
+};
+
+interface IncrementedTool {
+	executor: { readonly owner: string; readonly execute: ExecuteTool } | undefined;
+	readonly baseByOwner: Map<string, object>;
+}
+
+const INCREMENTS_SYMBOL = Symbol.for("omomp-shared/native-tool-increments");
+
+function incrementsOf(session: ToolSource): Map<string, IncrementedTool> {
+	const existing: unknown = Reflect.get(globalThis, INCREMENTS_SYMBOL);
+	let bySession: WeakMap<ToolSource, Map<string, IncrementedTool>>;
+	if (existing instanceof WeakMap) {
+		bySession = existing as typeof bySession;
+	} else {
+		bySession = new WeakMap();
+		Reflect.set(globalThis, INCREMENTS_SYMBOL, bySession);
+	}
+	let increments = bySession.get(session);
+	if (increments === undefined) {
+		increments = new Map();
+		bySession.set(session, increments);
+	}
+	return increments;
+}
+
+function forwardedFields(base: object): PropertyDescriptorMap {
+	const fields: PropertyDescriptorMap = {};
+	for (let level: object | null = base; level !== null && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
+		for (const key of Reflect.ownKeys(level)) {
+			if (key === "constructor" || Object.hasOwn(fields, key)) continue;
+			fields[key] = {
+				get() {
+					const value: unknown = Reflect.get(base, key);
+					return typeof value === "function" && key !== "parameters" ? value.bind(base) : value;
+				},
+				enumerable: true,
+				configurable: true,
+			};
+		}
+	}
+	return fields;
+}
+
+function topicsWithNativeFirst(base: object, increment: Pick<NativeToolIncrement, "docTopics">): () => Record<string, string> {
+	return () => {
+		const native: unknown = Reflect.get(base, "docTopics");
+		const nativeTopics: unknown = typeof native === "function" ? native.call(base) : undefined;
+		const topics: Record<string, string> = {};
+		for (const source of [nativeTopics, increment.docTopics?.()]) {
+			if (typeof source !== "object" || source === null) continue;
+			for (const [topic, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(source))) {
+				if (!Object.hasOwn(topics, topic)) Object.defineProperty(topics, topic, descriptor);
+			}
+		}
+		return topics;
+	};
+}
+
+export function nativeToolIncrement<P extends ToolParameters>(
+	session: ToolSource,
+	owner: string,
+	name: string,
+	increment: NativeToolIncrement<P>,
+): ToolDefinition<P> {
+	const increments = incrementsOf(session);
+	const tool: IncrementedTool = increments.get(name) ?? { executor: undefined, baseByOwner: new Map() };
+	const base = tool.baseByOwner.get(owner) ?? session.getToolByName(name);
+	if (base === undefined) throw new Error(`nativeToolIncrement(${name}): the session has no tool of this name`);
+
+	const descriptors = Object.getOwnPropertyDescriptors(increment);
+	const declaredParameters = descriptors.parameters;
+	if (declaredParameters !== undefined && "value" in declaredParameters) schemaOf(name, declaredParameters.value);
+	const description = descriptionDescriptor({ name, docTopics: increment.docTopics }, descriptors.description);
+	const parse = (toolCallId: string, params: unknown): unknown =>
+		declaredParameters === undefined ? params : normalizeAndValidate(name, toolCallId, schemaOf(name, increment.parameters), params);
+
+	const declaredExecute = increment.execute as ExecuteTool | undefined;
+	if (declaredExecute !== undefined) {
+		const holder = tool.executor?.owner;
+		if (holder !== undefined && holder !== owner) {
+			throw new Error(`nativeToolIncrement(${name}): ${owner} declares execute, and ${holder} already runs this tool in the session`);
+		}
+		tool.executor = {
+			owner,
+			execute: async (toolCallId, params, signal, onUpdate, ctx) =>
+				declaredExecute.call(increment, toolCallId, parse(toolCallId, params), signal, onUpdate, ctx),
+		};
+	} else if (tool.executor?.owner === owner) {
+		tool.executor = undefined;
+	}
+	tool.baseByOwner.set(owner, base);
+	increments.set(name, tool);
+
+	const execute: ExecuteTool = async (toolCallId, params, signal, onUpdate, ctx) => {
+		if (tool.executor?.owner === owner) return tool.executor.execute(toolCallId, params, signal, onUpdate, ctx);
+		const parsed = parse(toolCallId, params) as Record<string, unknown>;
+		if (tool.executor !== undefined) return tool.executor.execute(toolCallId, parsed, signal, onUpdate, ctx);
+		if (ctx.invokeTool === undefined) throw new Error(`nativeToolIncrement(${name}): omp has no built-in ${name} to run this call`);
+		return ctx.invokeTool(parsed, { signal, onUpdate });
+	};
+
+	return Object.create(Object.prototype, {
+		...forwardedFields(base),
+		...descriptors,
+		...(description === undefined ? {} : { description }),
+		...(increment.docTopics === undefined
+			? {}
+			: { docTopics: { value: topicsWithNativeFirst(base, increment), enumerable: true, writable: true, configurable: true } }),
+		...(declaredParameters === undefined
+			? {}
+			: { lenientArgValidation: { value: true, enumerable: true, writable: true, configurable: true } }),
+		openArgStream: { value: undefined, enumerable: true, writable: true, configurable: true },
+		speculation: { value: undefined, enumerable: true, writable: true, configurable: true },
+		execute: { value: execute, enumerable: true, writable: true, configurable: true },
+	});
 }
 
 export function omompTool<D extends OmompToolDefinitionShape>(definition: D): D {
