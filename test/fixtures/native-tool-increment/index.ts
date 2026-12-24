@@ -15,6 +15,7 @@ export default function nativeIncrement(pi: ExtensionAPI): void {
 				execute: async (_id, params, _signal, _onUpdate, toolCtx) => {
 					const call = params as Record<string, unknown>;
 					if (call.command === "fixture-own") return { content: [{ type: "text", text: "FIXTURE_OWN_RESULT" }] };
+					if (call.command === "fixture-large") return { content: [{ type: "text", text: "large\n".repeat(100_000) }] };
 					if (toolCtx.invokeTool === undefined) throw new Error("omp gave the fixture no built-in bash");
 					return toolCtx.invokeTool(call);
 				},

@@ -473,9 +473,16 @@ export type NativeToolIncrement<P extends ToolParameters = ToolParameters> = Par
 	formatApprovalDetails?(args: unknown): string | string[] | undefined;
 };
 
+interface IncrementLayer {
+	readonly fields: PropertyDescriptorMap;
+	readonly topics: (() => Readonly<Record<string, string>>) | undefined;
+	readonly parse: ((toolCallId: string, params: unknown) => unknown) | undefined;
+	readonly execute: ExecuteTool | undefined;
+}
+
 interface IncrementedTool {
-	executor: { readonly owner: string; readonly execute: ExecuteTool } | undefined;
-	readonly baseByOwner: Map<string, object>;
+	readonly base: object;
+	readonly layers: Map<string, IncrementLayer>;
 }
 
 const INCREMENTS_SYMBOL = Symbol.for("omomp-shared/native-tool-increments");
@@ -500,7 +507,7 @@ function incrementsOf(session: ToolSource): Map<string, IncrementedTool> {
 function forwardedFields(base: object): PropertyDescriptorMap {
 	const fields: PropertyDescriptorMap = {};
 	for (let level: object | null = base; level !== null && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
-		for (const key of Reflect.ownKeys(level)) {
+		for (const key of Object.getOwnPropertyNames(level)) {
 			if (key === "constructor" || Object.hasOwn(fields, key)) continue;
 			fields[key] = {
 				get() {
@@ -515,19 +522,53 @@ function forwardedFields(base: object): PropertyDescriptorMap {
 	return fields;
 }
 
-function topicsWithNativeFirst(base: object, increment: Pick<NativeToolIncrement, "docTopics">): () => Record<string, string> {
-	return () => {
-		const native: unknown = Reflect.get(base, "docTopics");
-		const nativeTopics: unknown = typeof native === "function" ? native.call(base) : undefined;
-		const topics: Record<string, string> = {};
-		for (const source of [nativeTopics, increment.docTopics?.()]) {
-			if (typeof source !== "object" || source === null) continue;
-			for (const [topic, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(source))) {
-				if (!Object.hasOwn(topics, topic)) Object.defineProperty(topics, topic, descriptor);
-			}
+function topicsWithNativeFirst(base: object, added: readonly (() => object)[]): Record<string, string> {
+	const native: unknown = Reflect.get(base, "docTopics");
+	const nativeTopics: unknown = typeof native === "function" ? native.call(base) : undefined;
+	const topics: Record<string, string> = {};
+	for (const source of [nativeTopics, ...added.map((read) => read())]) {
+		if (typeof source !== "object" || source === null) continue;
+		for (const [topic, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(source))) {
+			if (!Object.hasOwn(topics, topic)) Object.defineProperty(topics, topic, descriptor);
 		}
-		return topics;
+	}
+	return topics;
+}
+
+function incrementLayer<P extends ToolParameters>(name: string, increment: NativeToolIncrement<P>): IncrementLayer {
+	const fields = Object.getOwnPropertyDescriptors(increment);
+	const { parameters } = fields;
+	if (parameters !== undefined && "value" in parameters) schemaOf(name, parameters.value);
+	const description = descriptionDescriptor({ name, docTopics: increment.docTopics }, fields.description);
+	return {
+		fields: { ...fields, ...(description === undefined ? {} : { description }) },
+		topics: increment.docTopics?.bind(increment),
+		parse:
+			parameters === undefined
+				? undefined
+				: (toolCallId, params) => normalizeAndValidate(name, toolCallId, schemaOf(name, increment.parameters), params),
+		execute: increment.execute?.bind(increment) as ExecuteTool | undefined,
 	};
+}
+
+function composedTool({ base, layers }: IncrementedTool, name: string): object {
+	const ordered = [...layers.values()];
+	const parse = ordered.findLast((layer) => layer.parse !== undefined)?.parse;
+	const declared = ordered.find((layer) => layer.execute !== undefined)?.execute;
+	const topics = ordered.flatMap((layer) => layer.topics ?? []);
+	const execute: ExecuteTool = async (toolCallId, params, signal, onUpdate, ctx) => {
+		const parsed = parse === undefined ? params : parse(toolCallId, params);
+		if (declared !== undefined) return declared(toolCallId, parsed, signal, onUpdate, ctx);
+		if (ctx.invokeTool === undefined) throw new Error(`nativeToolIncrement(${name}): omp has no built-in ${name} to run this call`);
+		return ctx.invokeTool(parsed as Record<string, unknown>, { signal, onUpdate });
+	};
+	const own: Record<string, unknown> = { openArgStream: undefined, speculation: undefined, execute };
+	if (parse !== undefined) own.lenientArgValidation = true;
+	if (topics.length > 0) own.docTopics = () => topicsWithNativeFirst(base, topics);
+	return Object.defineProperties(
+		{},
+		Object.assign(forwardedFields(base), ...ordered.map((layer) => layer.fields), Object.getOwnPropertyDescriptors(own)),
+	);
 }
 
 export function nativeToolIncrement<P extends ToolParameters>(
@@ -537,56 +578,23 @@ export function nativeToolIncrement<P extends ToolParameters>(
 	increment: NativeToolIncrement<P>,
 ): ToolDefinition<P> {
 	const increments = incrementsOf(session);
-	const tool: IncrementedTool = increments.get(name) ?? { executor: undefined, baseByOwner: new Map() };
-	const base = tool.baseByOwner.get(owner) ?? session.getToolByName(name);
-	if (base === undefined) throw new Error(`nativeToolIncrement(${name}): the session has no tool of this name`);
-
-	const descriptors = Object.getOwnPropertyDescriptors(increment);
-	const declaredParameters = descriptors.parameters;
-	if (declaredParameters !== undefined && "value" in declaredParameters) schemaOf(name, declaredParameters.value);
-	const description = descriptionDescriptor({ name, docTopics: increment.docTopics }, descriptors.description);
-	const parse = (toolCallId: string, params: unknown): unknown =>
-		declaredParameters === undefined ? params : normalizeAndValidate(name, toolCallId, schemaOf(name, increment.parameters), params);
-
-	const declaredExecute = increment.execute as ExecuteTool | undefined;
-	if (declaredExecute !== undefined) {
-		const holder = tool.executor?.owner;
-		if (holder !== undefined && holder !== owner) {
-			throw new Error(`nativeToolIncrement(${name}): ${owner} declares execute, and ${holder} already runs this tool in the session`);
-		}
-		tool.executor = {
-			owner,
-			execute: async (toolCallId, params, signal, onUpdate, ctx) =>
-				declaredExecute.call(increment, toolCallId, parse(toolCallId, params), signal, onUpdate, ctx),
-		};
-	} else if (tool.executor?.owner === owner) {
-		tool.executor = undefined;
+	let tool = increments.get(name);
+	if (tool === undefined) {
+		const base = session.getToolByName(name);
+		if (base === undefined) throw new Error(`nativeToolIncrement(${name}): the session has no tool of this name`);
+		tool = { base, layers: new Map() };
 	}
-	tool.baseByOwner.set(owner, base);
+	const layer = incrementLayer(name, increment);
+	if (layer.execute !== undefined) {
+		for (const [holder, { execute }] of tool.layers) {
+			if (holder !== owner && execute !== undefined) {
+				throw new Error(`nativeToolIncrement(${name}): ${owner} declares execute, and ${holder} already runs this tool in the session`);
+			}
+		}
+	}
+	tool.layers.set(owner, layer);
 	increments.set(name, tool);
-
-	const execute: ExecuteTool = async (toolCallId, params, signal, onUpdate, ctx) => {
-		if (tool.executor?.owner === owner) return tool.executor.execute(toolCallId, params, signal, onUpdate, ctx);
-		const parsed = parse(toolCallId, params) as Record<string, unknown>;
-		if (tool.executor !== undefined) return tool.executor.execute(toolCallId, parsed, signal, onUpdate, ctx);
-		if (ctx.invokeTool === undefined) throw new Error(`nativeToolIncrement(${name}): omp has no built-in ${name} to run this call`);
-		return ctx.invokeTool(parsed, { signal, onUpdate });
-	};
-
-	return Object.create(Object.prototype, {
-		...forwardedFields(base),
-		...descriptors,
-		...(description === undefined ? {} : { description }),
-		...(increment.docTopics === undefined
-			? {}
-			: { docTopics: { value: topicsWithNativeFirst(base, increment), enumerable: true, writable: true, configurable: true } }),
-		...(declaredParameters === undefined
-			? {}
-			: { lenientArgValidation: { value: true, enumerable: true, writable: true, configurable: true } }),
-		openArgStream: { value: undefined, enumerable: true, writable: true, configurable: true },
-		speculation: { value: undefined, enumerable: true, writable: true, configurable: true },
-		execute: { value: execute, enumerable: true, writable: true, configurable: true },
-	});
+	return composedTool(tool, name) as ToolDefinition<P>;
 }
 
 export function omompTool<D extends OmompToolDefinitionShape>(definition: D): D {

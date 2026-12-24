@@ -1,9 +1,16 @@
 import { beforeAll, expect, test } from "bun:test";
 import { z } from "@oh-my-pi/omptype/zod";
 import { BUILTIN_TOOLS, type ExtensionContext, Settings, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { stubExtensionContext } from "../src/host-stub.ts";
 import { addSessionToolTopics, type ToolTopicSession } from "../src/internal-url.ts";
-import { nativeToolIncrement, TOPIC_INDEX_HEADER } from "../src/tool-entry.ts";
+import { nativeToolIncrement, omompTool, TOPIC_INDEX_HEADER } from "../src/tool-entry.ts";
+
+const CALL_FIELDS = z.object({
+	path: z.string().describe("path"),
+	mode: z.string().optional().describe("mode"),
+});
 
 const OWNER_A = "tests/alpha";
 const OWNER_B = "tests/beta";
@@ -28,7 +35,7 @@ async function liveSession(): Promise<ToolSession & ToolTopicSession> {
 	for (const name of ["read", "edit"] as const) {
 		const tool = await BUILTIN_TOOLS[name](session);
 		if (tool === null) throw new Error(`omp built no ${name} tool`);
-		tools.set(name, tool);
+		tools.set(name, wrapToolWithMetaNotice(tool));
 	}
 	return session;
 }
@@ -75,12 +82,8 @@ test("without an execute, a call goes to the built-in tool with its arguments un
 
 test("an execute handles its own calls and passes the rest on; its parameters drop empty values", async () => {
 	const session = await liveSession();
-	const parameters = z.object({
-		path: z.string().describe("path"),
-		mode: z.string().optional().describe("mode"),
-	});
 	const copy = nativeToolIncrement(session, OWNER_A, "read", {
-		parameters,
+		parameters: CALL_FIELDS,
 		execute: async (_id, params, _signal, _onUpdate, ctx) => {
 			if (params.mode !== undefined) return text(`own ${params.mode}`);
 			if (ctx.invokeTool === undefined) throw new Error("no built-in tool");
@@ -107,6 +110,34 @@ test("a second owner's execute is refused, naming the tool and both owners; its 
 	expect(calls).toEqual([]);
 	const other = await liveSession();
 	expect(() => nativeToolIncrement(other, OWNER_B, "read", { execute })).not.toThrow();
+});
+
+test("a later owner's increment keeps the earlier one's fields, and its parameters still check every call", async () => {
+	const session = await liveSession();
+	nativeToolIncrement(session, OWNER_A, "read", { parameters: CALL_FIELDS, docTopics: () => ({ alpha: "alpha body" }) });
+	const labelled = nativeToolIncrement(session, OWNER_B, "read", { label: "Beta", docTopics: () => ({ beta: "beta body" }) });
+	expect(labelled.label).toBe("Beta");
+	expect(Reflect.get(labelled, "parameters")).toBe(CALL_FIELDS);
+	expect(Object.keys(Reflect.get(labelled, "docTopics")())).toEqual(["sources", "urls", "alpha", "beta"]);
+	const { ctx, calls } = nativeRun();
+	await labelled.execute("call-1", { path: "a", mode: "" }, undefined, undefined, ctx);
+	expect(calls).toEqual([{ path: "a" }]);
+	await expect(labelled.execute("call-2", { mode: "x" }, undefined, undefined, ctx)).rejects.toThrow("path");
+	expect(calls).toHaveLength(1);
+});
+
+test("omp caps a large result of the increment's own execute, as it does for any other tool", async () => {
+	const session = await liveSession();
+	const large = "x\n".repeat(200_000);
+	const execute = async () => text(large);
+	const context = { sessionManager: SessionManager.inMemory(process.cwd()), settings };
+	const size = async (definition: object): Promise<number> => {
+		const tool = wrapToolWithMetaNotice(Object(definition));
+		return JSON.stringify((await tool.execute("call-1", { path: "a" }, undefined, undefined, context)).content).length;
+	};
+	const copied = await size(nativeToolIncrement(session, OWNER_A, "read", { execute }));
+	expect(copied).toBeLessThan(large.length / 2);
+	expect(copied).toBe(await size(omompTool({ name: "read", label: "Own", description: "Own.", parameters: CALL_FIELDS, execute })));
 });
 
 test("topics of the increment follow the native and added ones, and its description lists only its own", async () => {

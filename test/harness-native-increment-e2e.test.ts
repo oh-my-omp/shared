@@ -11,6 +11,7 @@ const CALLS: readonly ScriptedCall[] = [
 	{ name: "read", arguments: { path: "help://read/extra" } },
 	{ name: "bash", arguments: { command: "echo native-$((20 + 22))" } },
 	{ name: "bash", arguments: { command: "fixture-own" } },
+	{ name: "bash", arguments: { command: "fixture-large" } },
 ];
 
 const WireTools = z.array(z.object({ function: z.object({ name: z.string() }).passthrough() }).passthrough());
@@ -63,6 +64,8 @@ test(
 		expect(copied.results[2]).toBe(String(native.results[2]));
 		expect(copied.results[2]).toContain("native-42");
 		expect(copied.results[3]).toContain("FIXTURE_OWN_RESULT");
+		expect(copied.results[4]).toContain("large");
+		expect(copied.results[4]?.length).toBeLessThan(100_000);
 	},
 	TIMEOUT_MS * 2,
 );

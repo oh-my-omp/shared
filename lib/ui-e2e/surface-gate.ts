@@ -164,10 +164,9 @@ async function unwrapToolObject(project: TsProject, expr: Node): Promise<ObjectL
 		if (isObjectLiteralExpression(current)) return current;
 		if (isCallExpression(current)) {
 			const resolved = await project.resolvedSymbolName(current.expression);
-			const definition =
-				resolved?.name === "omompTool" ? current.arguments[0] : resolved?.name === "nativeToolIncrement" ? current.arguments[3] : undefined;
-			if (definition !== undefined) {
-				current = skipParens(definition);
+			const first = current.arguments[0];
+			if (resolved?.name === "omompTool" && first !== undefined) {
+				current = skipParens(first);
 				continue;
 			}
 			return undefined;
