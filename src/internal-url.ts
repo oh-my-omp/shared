@@ -6,7 +6,7 @@ import type { InternalUrlRouter, ProtocolHandler } from "@oh-my-pi/pi-coding-age
 const OWNER_BRAND = Symbol.for("omomp-shared/internal-url");
 const TOOL_HUB_SYMBOL = Symbol.for("omomp-shared/tool-hub");
 const SESSION_TOPICS_SYMBOL = Symbol.for("omomp-shared/session-tool-topics");
-const TOPIC_SOURCES_SYMBOL = Symbol.for("omomp-shared/tool-topic-sources");
+const OWN_TOPICS_SYMBOL = Symbol.for("omomp-shared/tool-own-topics");
 
 export type SchemeHolder = { readonly kind: "owner"; readonly id: string } | { readonly kind: "unbranded" };
 
@@ -143,21 +143,27 @@ export interface SessionToolTopicsResult {
 
 type OwnerDocs = Map<string, readonly ToolTopicDoc[]>;
 
-function addedDocsOf(session: ToolTopicSession): OwnerDocs {
+interface SessionTopics {
+	readonly byOwner: OwnerDocs;
+	added(tool: string): Record<string, string>;
+}
+
+function sessionTopicsOf(session: ToolTopicSession): SessionTopics {
 	const existing: unknown = Reflect.get(globalThis, SESSION_TOPICS_SYMBOL);
-	let bySession: WeakMap<ToolTopicSession, OwnerDocs>;
+	let bySession: WeakMap<ToolTopicSession, SessionTopics>;
 	if (existing instanceof WeakMap) {
 		bySession = existing as typeof bySession;
 	} else {
 		bySession = new WeakMap();
 		Reflect.set(globalThis, SESSION_TOPICS_SYMBOL, bySession);
 	}
-	let byOwner = bySession.get(session);
-	if (byOwner === undefined) {
-		byOwner = new Map();
-		bySession.set(session, byOwner);
+	let topics = bySession.get(session);
+	if (topics === undefined) {
+		const byOwner: OwnerDocs = new Map();
+		topics = { byOwner, added: (tool) => withAddedTopics({}, byOwner, tool) };
+		bySession.set(session, topics);
 	}
-	return byOwner;
+	return topics;
 }
 
 function withAddedTopics(topics: Record<string, string>, byOwner: OwnerDocs, tool: string): Record<string, string> {
@@ -172,16 +178,15 @@ function withAddedTopics(topics: Record<string, string>, byOwner: OwnerDocs, too
 
 function serveAddedTopics(tool: SessionTool, name: string, byOwner: OwnerDocs): void {
 	const native = tool.docTopics;
-	if (native !== undefined && Object.hasOwn(native, TOPIC_SOURCES_SYMBOL)) return;
-	const own = (): Readonly<Record<string, string>> => native?.call(tool) ?? {};
-	const added = () => withAddedTopics({}, byOwner, name);
-	const docTopics = () => withAddedTopics(Object.defineProperties({}, Object.getOwnPropertyDescriptors(own())), byOwner, name);
-	Object.defineProperty(docTopics, TOPIC_SOURCES_SYMBOL, { value: { own, added } });
+	if (native !== undefined && Object.hasOwn(native, OWN_TOPICS_SYMBOL)) return;
+	const own = () => native?.call(tool);
+	const docTopics = () => withAddedTopics(Object.defineProperties({}, Object.getOwnPropertyDescriptors(own() ?? {})), byOwner, name);
+	Object.defineProperty(docTopics, OWN_TOPICS_SYMBOL, { value: own });
 	Object.defineProperty(tool, "docTopics", { value: docTopics, enumerable: true, writable: true, configurable: true });
 }
 
 export function addSessionToolTopics(session: ToolTopicSession, owner: string, docs: readonly ToolTopicDoc[]): SessionToolTopicsResult {
-	const byOwner = addedDocsOf(session);
+	const { byOwner } = sessionTopicsOf(session);
 	byOwner.delete(owner);
 
 	const accepted: ToolTopicDoc[] = [];

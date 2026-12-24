@@ -482,19 +482,18 @@ interface IncrementLayer {
 
 type TopicSource = () => Readonly<Record<string, string>>;
 
-interface TopicSources {
-	readonly own: TopicSource;
-	readonly added: TopicSource | undefined;
+interface AddedTopics {
+	added(tool: string): Readonly<Record<string, string>>;
 }
 
 interface IncrementedTool {
 	readonly base: object;
 	readonly layers: Map<string, IncrementLayer>;
-	added: TopicSource | undefined;
 }
 
 const INCREMENTS_SYMBOL = Symbol.for("omomp-shared/native-tool-increments");
-const TOPIC_SOURCES_SYMBOL = Symbol.for("omomp-shared/tool-topic-sources");
+const SESSION_TOPICS_SYMBOL = Symbol.for("omomp-shared/session-tool-topics");
+const OWN_TOPICS_SYMBOL = Symbol.for("omomp-shared/tool-own-topics");
 
 function incrementsOf(session: ToolSource): Map<string, IncrementedTool> {
 	const existing: unknown = Reflect.get(globalThis, INCREMENTS_SYMBOL);
@@ -531,24 +530,31 @@ function forwardedFields(base: object): PropertyDescriptorMap {
 	return fields;
 }
 
-function topicSourcesOf(tool: object): TopicSources {
-	const docTopics: unknown = Reflect.get(tool, "docTopics");
-	if (typeof docTopics !== "function") return { own: () => ({}), added: undefined };
-	const sources: TopicSources | undefined = Reflect.get(docTopics, TOPIC_SOURCES_SYMBOL);
-	return sources ?? { own: () => docTopics.call(tool), added: undefined };
+function nativeTopics(base: object): Readonly<Record<string, string>> | undefined {
+	const docTopics: unknown = Reflect.get(base, "docTopics");
+	if (typeof docTopics !== "function") return undefined;
+	const own: TopicSource | undefined = Reflect.get(docTopics, OWN_TOPICS_SYMBOL);
+	return own === undefined ? docTopics.call(base) : own();
 }
 
-function composedTopics({ base, layers, added }: IncrementedTool): Record<string, string> {
-	const native = topicSourcesOf(base);
-	const declared = [...layers.values()].flatMap((layer) => layer.topics ?? []);
+function addedTopics(session: ToolSource, name: string): Readonly<Record<string, string>> | undefined {
+	const bySession: unknown = Reflect.get(globalThis, SESSION_TOPICS_SYMBOL);
+	if (!(bySession instanceof WeakMap)) return undefined;
+	const topics: AddedTopics | undefined = bySession.get(session);
+	return topics?.added(name);
+}
+
+function composedTopics(session: ToolSource, { base, layers }: IncrementedTool, name: string): Record<string, string> | undefined {
+	const native = nativeTopics(base);
+	const declared = [...layers.values()].map((layer) => layer.topics?.());
 	const topics: Record<string, string> = {};
-	for (const read of [native.own, ...declared, native.added ?? added]) {
-		if (read === undefined) continue;
-		for (const [topic, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(read()))) {
+	for (const source of [native, ...declared, addedTopics(session, name)]) {
+		if (source === undefined) continue;
+		for (const [topic, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(source))) {
 			if (!Object.hasOwn(topics, topic)) Object.defineProperty(topics, topic, descriptor);
 		}
 	}
-	return topics;
+	return native === undefined && Object.keys(topics).length === 0 ? undefined : topics;
 }
 
 function incrementLayer<P extends ToolParameters>(name: string, increment: NativeToolIncrement<P>): IncrementLayer {
@@ -567,21 +573,24 @@ function incrementLayer<P extends ToolParameters>(name: string, increment: Nativ
 	};
 }
 
-function composedTool(tool: IncrementedTool, name: string): object {
+function composedTool(session: ToolSource, tool: IncrementedTool, name: string): object {
 	const { base, layers } = tool;
 	const ordered = [...layers.values()];
 	const parse = ordered.findLast((layer) => layer.parse !== undefined)?.parse;
 	const declared = ordered.find((layer) => layer.execute !== undefined)?.execute;
-	const extendsTopics = tool.added !== undefined || ordered.some((layer) => layer.topics !== undefined);
 	const execute: ExecuteTool = async (toolCallId, params, signal, onUpdate, ctx) => {
 		const parsed = parse === undefined ? params : parse(toolCallId, params);
 		if (declared !== undefined) return declared(toolCallId, parsed, signal, onUpdate, ctx);
 		if (ctx.invokeTool === undefined) throw new Error(`nativeToolIncrement(${name}): omp has no built-in ${name} to run this call`);
 		return ctx.invokeTool(parsed as Record<string, unknown>, { signal, onUpdate });
 	};
-	const own: Record<string, unknown> = { openArgStream: undefined, speculation: undefined, execute };
+	const own: Record<string, unknown> = {
+		openArgStream: undefined,
+		speculation: undefined,
+		execute,
+		docTopics: () => composedTopics(session, tool, name),
+	};
 	if (parse !== undefined) own.lenientArgValidation = true;
-	if (extendsTopics) own.docTopics = () => composedTopics(tool);
 	return Object.defineProperties(
 		{},
 		Object.assign(forwardedFields(base), ...ordered.map((layer) => layer.fields), Object.getOwnPropertyDescriptors(own)),
@@ -597,7 +606,7 @@ export function nativeToolIncrement<P extends ToolParameters>(
 	const increments = incrementsOf(session);
 	const live = session.getToolByName(name);
 	if (live === undefined) throw new Error(`nativeToolIncrement(${name}): the session has no tool of this name`);
-	const tool: IncrementedTool = increments.get(name) ?? { base: live, layers: new Map(), added: undefined };
+	const tool: IncrementedTool = increments.get(name) ?? { base: live, layers: new Map() };
 	const layer = incrementLayer(name, increment);
 	if (layer.execute !== undefined) {
 		for (const [holder, { execute }] of tool.layers) {
@@ -606,10 +615,9 @@ export function nativeToolIncrement<P extends ToolParameters>(
 			}
 		}
 	}
-	tool.added ??= topicSourcesOf(live).added;
 	tool.layers.set(owner, layer);
 	increments.set(name, tool);
-	return composedTool(tool, name) as ToolDefinition<P>;
+	return composedTool(session, tool, name) as ToolDefinition<P>;
 }
 
 export function omompTool<D extends OmompToolDefinitionShape>(definition: D): D {

@@ -41,7 +41,7 @@ async function liveSession(): Promise<LiveSession> {
 			tools.set(tool.name, wrapToolWithMetaNotice(tool));
 		},
 	};
-	for (const name of ["read", "edit"] as const) {
+	for (const name of ["read", "edit", "grep"] as const) {
 		const tool = await BUILTIN_TOOLS[name](session);
 		if (tool === null) throw new Error(`omp built no ${name} tool`);
 		tools.set(name, wrapToolWithMetaNotice(tool));
@@ -191,6 +191,27 @@ test("an owner's new topics replace its earlier ones, though another owner's cop
 	declare({ alpha: "second" });
 	expect(Object.keys(topics()).sort()).toEqual(["added", "alpha", "beta", "sources", "urls"]);
 	expect(topics().alpha).toBe("second");
+});
+
+test("a copy registered again as it was still serves the topics added since it was made", async () => {
+	const session = await liveSession();
+	const copy = nativeToolIncrement(session, OWNER_A, "read", { label: "Alpha" });
+	session.register(1, copy);
+	addSessionToolTopics(session, "tests/topics", [{ tool: "read", topic: "added", title: "Added", when: "in a test", body: "added body" }]);
+	session.register(1, copy);
+	expect(Object.keys(session.getToolByName("read")?.docTopics?.() ?? {})).toEqual(["sources", "urls", "added"]);
+	addSessionToolTopics(session, "tests/topics", []);
+	expect(Object.keys(session.getToolByName("read")?.docTopics?.() ?? {})).toEqual(["sources", "urls"]);
+});
+
+test("topics an owner first declares later appear on the live copy, which has none until then", async () => {
+	const session = await liveSession();
+	const topics = () => session.getToolByName("grep")?.docTopics?.();
+	session.register(1, nativeToolIncrement(session, OWNER_A, "grep", { label: "Alpha" }));
+	session.register(2, nativeToolIncrement(session, OWNER_B, "grep", { label: "Beta" }));
+	expect(topics()).toBeUndefined();
+	session.register(1, nativeToolIncrement(session, OWNER_A, "grep", { docTopics: () => ({ alpha: "alpha body" }) }));
+	expect(topics()).toEqual({ alpha: "alpha body" });
 });
 
 test("a description that breaks the omompTool rules, and a tool the session lacks, are refused", async () => {

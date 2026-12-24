@@ -39,7 +39,7 @@ The model-visible behaviour:
 `addSessionToolTopics(session, owner, docs)` adds `help://<tool>/<topic>` topics to tools the session already has, omp's own included. Call it from `session_start` with the session of the calling agent (`AgentRegistry.global().get(ctx.agent.id)?.session`, narrowed with the host's `isLocalAgentSession`), in main and sub sessions alike; it extends only those tools' `docTopics`, so omp's own `help://` serves the added topics and the tool definitions the model is sent stay the same.
 
 - **Order:** `help://<tool>` lists the tool's own topics first, then the added ones.
-- **Owner:** a later call by the same `owner` in the same session replaces the topics of its previous call; other owners' topics stay. Added topics belong to the session, so they stay when `nativeToolIncrement` copies the tool again.
+- **Owner:** a later call by the same `owner` in the same session replaces the topics of its previous call; other owners' topics stay. Added topics belong to the session: a tool registered through `nativeToolIncrement` keeps serving them when it is copied or registered again. Any other tool that is registered again serves them after the owner's next call.
 - **Result:** `rejectedTopics` names each topic whose name the tool already had, which keeps its existing body; `missingTools` names each tool the session does not have.
 
 ## Host test helpers
