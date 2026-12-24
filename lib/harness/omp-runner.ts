@@ -322,6 +322,10 @@ type StepHost = { readonly channel: Channel; readonly served: (rule: number, tim
 
 async function runStep(host: StepHost, step: DriverStep, index: number, timeoutMs: number): Promise<HostDiagnostic[]> {
 	const { channel } = host;
+	if (step.kind === "wait") {
+		await Bun.sleep(step.ms);
+		return [];
+	}
 	if (step.kind === "prompt_abort") return runPromptAbort(channel, step, index, timeoutMs);
 	if (step.kind === "branch_to_start") return branchToStart(channel, index, timeoutMs);
 	if (step.kind === "await_rule") {
@@ -349,6 +353,7 @@ function localDay(date: Date): string {
 
 async function logDiagnostics(pid: number, days: readonly Date[], allowed: readonly RegExp[]): Promise<HostDiagnostic[]> {
 	const found: HostDiagnostic[] = [];
+	const startedAt = Math.min(...days.map((day) => day.getTime()));
 	for (const day of new Set(days.map(localDay))) {
 		const file = path.join(homedir(), ".omp", "logs", `omp.${day}.${pid}.log`);
 		const text = await readFile(file, "utf8").catch(() => "");
@@ -356,6 +361,7 @@ async function logDiagnostics(pid: number, days: readonly Date[], allowed: reado
 			if (line.trim() === "") continue;
 			const record: unknown = JSON.parse(line);
 			if (!isRecord(record) || typeof record.level !== "string" || REPORTED_LOG_LEVELS[record.level] !== true) continue;
+			if (typeof record.timestamp === "string" && Date.parse(record.timestamp) < startedAt) continue;
 			const message = `${String(record.message)}${Object.keys(record).length > 4 ? ` ${line}` : ""}`;
 			if (allowed.some((pattern) => pattern.test(message))) continue;
 			found.push({ kind: "log", level: record.level, message });

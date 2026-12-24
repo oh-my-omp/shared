@@ -7,6 +7,7 @@ export type DriverStep =
 	| { readonly kind: "prompt"; readonly text: string }
 	| { readonly kind: "command"; readonly command: string }
 	| { readonly kind: "abort" }
+	| { readonly kind: "wait"; readonly ms: number }
 	| { readonly kind: "prompt_abort"; readonly text: string; readonly afterToolResults: number }
 	| { readonly kind: "await_rule"; readonly rule: number }
 	| { readonly kind: "branch_to_start" };

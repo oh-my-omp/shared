@@ -4,7 +4,7 @@ import path from "node:path";
 import { extractToolManifest, reconcileManifestWithWire, type ToolManifest } from "../lib/harness/manifest.ts";
 import { runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
 import { type HarnessProvider, startHarnessProvider } from "../lib/harness/provider-server.ts";
-import { matches, type RpcScenarioSpec } from "../lib/harness/scenario.ts";
+import { type DriverStep, matches, type RpcScenarioSpec } from "../lib/harness/scenario.ts";
 import { createTriggerKit, TriggerSchemaError } from "../lib/harness/trigger-gen.ts";
 import type { WireApi, WireRequestSnapshot } from "../lib/harness/wire-schema.ts";
 
@@ -17,6 +17,10 @@ const TOOL_TOPICS = path.join(OMP_CONFIG_AGENT, "extensions", "tool-topics", "in
 const SUMMARIZER_SYSTEM = "Summarize user";
 const SUMMARY_TEXT = "harness compact summary";
 const REAL_OMP_TIMEOUT_MS = 90_000;
+const RESUME_PACES: readonly { readonly id: string; readonly label: string; readonly pause: readonly DriverStep[] }[] = [
+	{ id: "at-once", label: "a prompt sent at once", pause: [] },
+	{ id: "later", label: "a prompt sent seconds later", pause: [{ kind: "wait", ms: 3_000 }] },
+];
 const TAMPER_MARK = "⚠TAMPER⚠";
 
 const PLUGIN_SOURCES = {
@@ -183,54 +187,57 @@ describe("fast E2E against real omp --mode rpc", () => {
 		REAL_OMP_TIMEOUT_MS,
 	);
 
-	test(
-		"omp-config + omp-todo-more: Anthropic native /compact matches the preceding live turn under compaction-prefix and resumes strict-append",
-		async () => {
-			const { provider } = harness();
-			const report = await runOmpScenario(provider, {
-				id: "omp-config-todo-anthropic-native-compact",
-				api: "anthropic-messages",
-				compaction: "provider-native",
-				extensions: [SYSTEM_PROMPT_REPLACE, APPEND_SYSTEM_MODEL, TOOL_TOPICS, TODO_ENTRY],
-				settings: {
-					inlineToolDescriptors: "on",
-					providers: { cacheRetention: "long" },
-					compaction: { keepRecentTokens: 1, methodOrder: ["remote"] },
-				},
-				allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
-				driverSteps: [
-					{ kind: "prompt", text: "native turn one" },
-					{ kind: "prompt", text: "native turn two" },
-					{ kind: "command", command: "/compact" },
-					{ kind: "prompt", text: "native turn three" },
-					{ kind: "prompt", text: "native turn four" },
-				],
-				rules: [
-					{
-						when: { kind: "isCompaction" },
-						action: { kind: "emit_anthropic_compaction", content: SUMMARY_TEXT, signature: "sig_native_e2e_1" },
-						prefixPolicy: "compaction-prefix",
+	for (const { id, label, pause } of RESUME_PACES) {
+		test(
+			`omp-config + omp-todo-more: Anthropic native /compact matches the preceding live turn under compaction-prefix and ${label} resumes strict-append`,
+			async () => {
+				const { provider } = harness();
+				const report = await runOmpScenario(provider, {
+					id: `omp-config-todo-anthropic-native-compact-${id}`,
+					api: "anthropic-messages",
+					compaction: "provider-native",
+					extensions: [SYSTEM_PROMPT_REPLACE, APPEND_SYSTEM_MODEL, TOOL_TOPICS, TODO_ENTRY],
+					settings: {
+						inlineToolDescriptors: "on",
+						providers: { cacheRetention: "long" },
+						compaction: { keepRecentTokens: 1, methodOrder: ["remote"] },
 					},
-					{
-						when: { kind: "containsText", text: SUMMARY_TEXT, scope: "messages" },
-						action: { kind: "emit_text", text: "resumed native" },
-						prefixPolicy: "reset-expected",
-						times: 1,
-					},
-					{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
-				],
-			});
-			console.info(reported(report));
-			clean(report);
-			expect(report.prefixViolations).toEqual([]);
-			const compactIndex = report.snapshots.findIndex((entry) => entry.snapshot.isCompaction);
-			expect(compactIndex).toBeGreaterThanOrEqual(2);
-			expect(report.snapshots[compactIndex]?.policy).toBe("compaction-prefix");
-			expect(report.snapshots[compactIndex]?.snapshot.cacheTtls).toEqual(["1h"]);
-			expect(report.snapshots.slice(compactIndex + 1).map((entry) => entry.policy)).toEqual(["reset-expected", "strict-append"]);
-		},
-		REAL_OMP_TIMEOUT_MS,
-	);
+					allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+					driverSteps: [
+						{ kind: "prompt", text: "native turn one" },
+						{ kind: "prompt", text: "native turn two" },
+						{ kind: "command", command: "/compact" },
+						...pause,
+						{ kind: "prompt", text: "native turn three" },
+						{ kind: "prompt", text: "native turn four" },
+					],
+					rules: [
+						{
+							when: { kind: "isCompaction" },
+							action: { kind: "emit_anthropic_compaction", content: SUMMARY_TEXT, signature: "sig_native_e2e_1" },
+							prefixPolicy: "compaction-prefix",
+						},
+						{
+							when: { kind: "containsText", text: SUMMARY_TEXT, scope: "messages" },
+							action: { kind: "emit_text", text: "resumed native" },
+							prefixPolicy: "reset-expected",
+							times: 1,
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				});
+				console.info(reported(report));
+				clean(report);
+				expect(report.prefixViolations).toEqual([]);
+				const compactIndex = report.snapshots.findIndex((entry) => entry.snapshot.isCompaction);
+				expect(compactIndex).toBeGreaterThanOrEqual(2);
+				expect(report.snapshots[compactIndex]?.policy).toBe("compaction-prefix");
+				expect(report.snapshots[compactIndex]?.snapshot.cacheTtls).toEqual(["1h"]);
+				expect(report.snapshots.slice(compactIndex + 1).map((entry) => entry.policy)).toEqual(["reset-expected", "strict-append"]);
+			},
+			REAL_OMP_TIMEOUT_MS,
+		);
+	}
 });
 
 describe("prefix oracle catches real tampering", () => {
