@@ -40,6 +40,7 @@ const REVISION_SHA256: Readonly<Record<number, string>> = {
 	4: "fbc440d0a3a87500e363e278954a0d9300df025bc17bca6378662e273d0ff60c",
 	5: "94bdfc2662004d57e3be33260914171d0b6d382c2e751bf25c77e39dd9f45394",
 	6: "54b864d9d72dc65be416d39633b077cecd54f5b6ecf476bde0f620bbaeda9b2a",
+	7: "293c2477bc8bd87c38c338adb3dce62f1a24bcaa31cb78aeb6c32645b8bd66df",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
@@ -135,6 +136,8 @@ function makeContext(entries: SessionEntry[], cwd = "/repo"): ExtensionContext {
 	const byId = new Map(entries.map((e) => [e.id, e]));
 	const sessionManager = {
 		getEntries: () => [...entries],
+		getBranch: () => [...entries],
+		getSessionFile: () => undefined,
 		getLeafId: () => (leaf ? leaf.id : null),
 		getEntry: (id: string) => byId.get(id),
 	};
@@ -195,7 +198,7 @@ describe("compact-handoff", () => {
 			}),
 		);
 
-		expect(runner.count("session_before_compact")).toBe(1);
+		expect(runner.count("session_before_compact")).toBe(2);
 		expect(runner.count("session.compacting")).toBe(1);
 		expect(() =>
 			getSharedCompactCoordinator().registerStrict(
@@ -721,18 +724,26 @@ describe("compact-handoff", () => {
 		expect(firstContent).toContain("pty=exited(0)");
 		expect(firstContent).not.toContain("pty=running");
 
-		const repeatWithoutCompact = await runner.emitBeforeAgentStart(
+		const afterInterruption = await runner.emitBeforeAgentStart(
 			{ type: "before_agent_start", reason: "prompt", prompt: "again", systemPrompt: [] },
 			ctx,
 		);
-		expect(repeatWithoutCompact).toEqual([]);
+		expect(afterInterruption).toEqual(firstStart);
 
-		await runner.emitCompact({ type: "session_compact", compactionEntry: cmp1, fromExtension: false }, ctx);
-		const duplicateIdStart = await runner.emitBeforeAgentStart(
+		const carried: SessionEntry = {
+			type: "custom_message",
+			id: "handoff_1",
+			parentId: "cmp_live_1",
+			timestamp: "2026-11-27T00:01:30.000Z",
+			customType: "omomp.shared.compact-handoff",
+			content: firstContent,
+			display: false,
+		};
+		const onceDelivered = await runner.emitBeforeAgentStart(
 			{ type: "before_agent_start", reason: "prompt", prompt: "dup", systemPrompt: [] },
-			ctx,
+			makeContext([u1, cmp1, carried]),
 		);
-		expect(duplicateIdStart).toEqual([]);
+		expect(onceDelivered).toEqual([]);
 
 		liveStatus = "running";
 		const cmp2: CompactionEntry = {

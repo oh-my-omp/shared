@@ -1,11 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { extractToolManifest, reconcileManifestWithWire, type ToolManifest } from "../lib/harness/manifest.ts";
 import { runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
 import { checkPrefixTransition } from "../lib/harness/prefix-oracle.ts";
 import { type HarnessProvider, startHarnessProvider } from "../lib/harness/provider-server.ts";
-import { type DriverStep, matches, type RpcScenarioSpec } from "../lib/harness/scenario.ts";
+import { type DriverStep, matches, type RpcScenarioSpec, type ScenarioRule } from "../lib/harness/scenario.ts";
 import { createTriggerKit, TriggerSchemaError } from "../lib/harness/trigger-gen.ts";
 import type { WireApi, WireRequestSnapshot } from "../lib/harness/wire-schema.ts";
 
@@ -13,6 +13,7 @@ const OMOMP = path.resolve(import.meta.dir, "..", "..");
 const TODO_ENTRY = path.join(OMOMP, "omp-todo-more", "index.ts");
 const OMP_CONFIG_AGENT = path.join(OMOMP, "omp-config", "agent");
 const SYSTEM_PROMPT_REPLACE = path.join(OMP_CONFIG_AGENT, "extensions-last", "system-prompt-replace", "index.ts");
+const REQUEST_HEAD_SOURCE = "omomp.shared/request-head";
 const APPEND_SYSTEM_MODEL = path.join(OMP_CONFIG_AGENT, "extensions", "append-system-model", "index.ts");
 const TOOL_TOPICS = path.join(OMP_CONFIG_AGENT, "extensions", "tool-topics", "index.ts");
 const SUMMARIZER_SYSTEM = "Summarize user";
@@ -92,6 +93,24 @@ const PLUGIN_SOURCES = {
 		'\tpi.registerTool({ name: "harness_late", label: "Late", description: "Arrive late.", loadMode: "essential", parameters: z.object({}), execute });',
 		"}",
 	],
+	"handoff.ts": [
+		'import { defineStatefulHarnessHandoff, registerCompactHandoff } from "./compact-handoff.ts";',
+		"export default function handoff(pi) {",
+		"\tregisterCompactHandoff(pi, defineStatefulHarnessHandoff({",
+		'\t\tpluginId: "harness-handoff",',
+		"\t\tcaptureState: () => true,",
+		'\t\trenderCompactPromptClaim: () => "harness state",',
+		'\t\trenderPostCompactInjection: () => ({ source: "harness/handoff", delivery: "delta-stream", content: "HARNESS-HANDOFF-BODY" }),',
+		"\t}));",
+		"}",
+	],
+	"interrupt.ts": [
+		"export default function interrupt(pi) {",
+		'\tpi.on("before_agent_start", (event, ctx) => {',
+		'\t\tif (event.prompt.includes("interrupted prompt")) ctx.abort();',
+		"\t});",
+		"}",
+	],
 	"compaction-ttl-tamper.ts": [
 		'import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";',
 		'import { cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/settings";',
@@ -138,11 +157,147 @@ beforeAll(async () => {
 	await Promise.all(
 		Object.entries(PLUGIN_SOURCES).map(([file, lines]) => writeFile(path.join(plugins ?? "", file), `${lines.join("\n")}\n`)),
 	);
+	await Promise.all(
+		["compact-handoff.ts", "context-delta.ts"].map((file) =>
+			copyFile(path.resolve(import.meta.dir, "..", "src", file), path.join(plugins ?? "", file)),
+		),
+	);
 });
 
 afterAll(async () => {
 	if (plugins !== undefined) await rm(plugins, { recursive: true, force: true });
 	await provider?.stop();
+});
+
+describe("a plugin's state after a compaction", () => {
+	const copies = (snapshot: WireRequestSnapshot): number =>
+		snapshot.messages.map((message) => message.rawJson.split("HARNESS-HANDOFF-BODY").length - 1).reduce((sum, count) => sum + count, 0);
+	const compacted = (snapshot: WireRequestSnapshot): boolean =>
+		!snapshot.isCompaction && matches({ kind: "containsText", text: SUMMARY_TEXT, scope: "messages" }, snapshot);
+	const compaction: ScenarioRule = {
+		when: { kind: "isCompaction" },
+		prefixPolicy: "compaction-prefix",
+		action: { kind: "emit_anthropic_compaction", content: SUMMARY_TEXT, signature: "sig_handoff" },
+	};
+	const spec = (
+		id: string,
+		overrides: Readonly<Record<string, unknown>>,
+		rest: Pick<RpcScenarioSpec, "driverSteps" | "rules">,
+	): RpcScenarioSpec => ({
+		id,
+		api: "anthropic-messages",
+		compaction: "provider-native",
+		extensions: [path.join(harness().plugins, "handoff.ts")],
+		settings: {
+			providers: { cacheRetention: "long" },
+			compaction: { enabled: true, asyncEnabled: false, keepRecentTokens: 1, methodOrder: ["remote"], ...overrides },
+		},
+		allowedLogs: [/./],
+		...rest,
+	});
+	const big = (id: string, size: number): ScenarioRule["action"] => ({
+		kind: "emit_tool_calls",
+		calls: [{ id, name: "bash", args: { command: `: ${"x ".repeat(size)}` } }],
+	});
+
+	test(
+		"reaches the next request of the same turn when the compaction comes midway",
+		async () => {
+			const report = await runOmpScenario(
+				harness().provider,
+				spec(
+					"handoff-midway",
+					{ thresholdTokens: 60_000 },
+					{
+						driverSteps: [
+							{ kind: "prompt", text: "long turn" },
+							{ kind: "prompt", text: "next prompt" },
+						],
+						rules: [
+							compaction,
+							{ when: { kind: "turnIndex", equals: 0 }, action: big("a", 30_000) },
+							{ when: { kind: "turnIndex", equals: 1 }, action: big("b", 60_000) },
+							{ when: { kind: "fallback" }, prefixPolicy: "reset-expected", action: { kind: "emit_text", text: "ok" } },
+						],
+					},
+				),
+			);
+			console.info(reported(report));
+			clean(report);
+			const after = report.snapshots.map((entry) => entry.snapshot).filter(compacted);
+			expect(after.length).toBeGreaterThanOrEqual(2);
+			expect(matches({ kind: "containsText", text: "next prompt", scope: "messages" }, sent(after[0]))).toBe(false);
+			expect(after.map(copies)).toEqual(after.map(() => 1));
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"reaches the retry after a request the provider refused as too long, without an extra request",
+		async () => {
+			const report = await runOmpScenario(
+				harness().provider,
+				spec(
+					"handoff-overflow",
+					{},
+					{
+						driverSteps: [
+							{ kind: "prompt", text: `first prompt ${"w ".repeat(20_000)}` },
+							{ kind: "prompt", text: "second prompt" },
+						],
+						rules: [
+							compaction,
+							{
+								when: { kind: "containsText", text: "second prompt", scope: "last-message" },
+								times: 1,
+								action: {
+									kind: "emit_error",
+									status: 400,
+									errorType: "invalid_request_error",
+									message: "prompt is too long: 210000 tokens > 200000 maximum",
+								},
+							},
+							{ when: { kind: "fallback" }, prefixPolicy: "reset-expected", action: { kind: "emit_text", text: "ok" } },
+						],
+					},
+				),
+			);
+			console.info(reported(report));
+			const after = report.snapshots.map((entry) => entry.snapshot).filter(compacted);
+			expect(report.snapshots).toHaveLength(4);
+			expect(after.map(copies)).toEqual([1]);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"reaches the next prompt when the prompt after the compaction was interrupted before it was sent",
+		async () => {
+			const report = await runOmpScenario(harness().provider, {
+				...spec(
+					"handoff-interrupted",
+					{},
+					{
+						driverSteps: [
+							{ kind: "prompt", text: "first prompt" },
+							{ kind: "command", command: "/compact" },
+							{ kind: "prompt", text: "interrupted prompt" },
+							{ kind: "prompt", text: "later prompt" },
+						],
+						rules: [compaction, { when: { kind: "fallback" }, prefixPolicy: "reset-expected", action: { kind: "emit_text", text: "ok" } }],
+					},
+				),
+				extensions: [path.join(harness().plugins, "handoff.ts"), path.join(harness().plugins, "interrupt.ts")],
+			});
+			console.info(reported(report));
+			const later = report.snapshots
+				.map((entry) => entry.snapshot)
+				.filter((snapshot) => matches({ kind: "containsText", text: "later prompt", scope: "messages" }, snapshot));
+			expect(later).toHaveLength(1);
+			expect(later.map(copies)).toEqual([1]);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
 });
 
 describe("fast E2E against real omp --mode rpc", () => {
@@ -508,11 +663,11 @@ describe("a base prompt omp renders again", () => {
 			expect(report.prefixViolations).toEqual([]);
 			const requests = report.snapshots.map((entry) => entry.snapshot);
 			expect(requests).toHaveLength(4);
-			const reminder = { kind: "hasSystemReminder", source: "omp-config/system-prompt-replace" } as const;
+			const reminder = { kind: "hasSystemReminder", source: REQUEST_HEAD_SOURCE } as const;
 			expect(matches(reminder, sent(requests[1]))).toBe(false);
 			expect(matches(reminder, sent(requests[2]))).toBe(true);
 			expect(sent(requests[2]).messages.filter((message) => message.rawJson.includes("NEW-DESCRIPTION"))).not.toHaveLength(0);
-			const reminders = sent(requests[3]).messages.filter((message) => message.rawJson.includes("omp-config/system-prompt-replace"));
+			const reminders = sent(requests[3]).messages.filter((message) => message.rawJson.includes(REQUEST_HEAD_SOURCE));
 			expect(reminders).toHaveLength(1);
 		},
 		REAL_OMP_TIMEOUT_MS,
@@ -649,7 +804,7 @@ describe("a base prompt omp renders again", () => {
 				expect(checkPrefixTransition(before, sent(requests[0]), "strict-append")).toBeUndefined();
 				expect(after.prefixViolations).toEqual([]);
 				expect(matches(changed, sent(requests[0]))).toBe(true);
-				const notices = sent(requests[2]).messages.filter((message) => message.rawJson.includes("omp-config/sent-tools"));
+				const notices = sent(requests[2]).messages.filter((message) => message.rawJson.includes(REQUEST_HEAD_SOURCE));
 				expect(notices).toHaveLength(1);
 				expect(after.toolResults.map((result) => [result.toolName, result.isError])).toEqual([["harness_shape", false]]);
 			},
@@ -719,18 +874,89 @@ describe("a base prompt omp renders again", () => {
 		);
 
 		test(
-			"is declared anew when the resumed session also has another tool",
+			"stays declared when the resumed session no longer has the tool, and one reminder says not to call it",
 			async () => {
-				const { plugins } = harness();
-				const { after } = await shapeRequest("shape-late", {
-					extensions: [path.join(plugins, "shape-tool.ts"), path.join(plugins, "late-tool.ts"), SYSTEM_PROMPT_REPLACE],
-					driverSteps: [{ kind: "prompt", text: "second prompt" }],
+				const { before, after } = await shapeRequest("shape-removed", {
+					extensions: [SYSTEM_PROMPT_REPLACE],
+					driverSteps: [
+						{ kind: "prompt", text: "second prompt" },
+						{ kind: "prompt", text: "third prompt" },
+					],
 					rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
 				});
-				const request = sent(after.snapshots[0]?.snapshot);
-				expect(request.tools.map((tool) => tool.name)).toContain("harness_late");
-				expect(request.tools.find((tool) => tool.name === "harness_shape")?.rawSchemaJson).toContain("harness_depth");
-				expect(matches(changed, request)).toBe(false);
+				const requests = after.snapshots.map((entry) => entry.snapshot);
+				expect(requests).toHaveLength(2);
+				for (const request of requests) expect(request.tools).toEqual(before.tools);
+				expect(checkPrefixTransition(before, sent(requests[0]), "strict-append")).toBeUndefined();
+				expect(after.prefixViolations).toEqual([]);
+				const told = sent(requests[1]).messages.filter((message) => message.rawJson.includes("Tool `harness_shape` is not available"));
+				expect(told).toHaveLength(1);
+			},
+			REAL_OMP_TIMEOUT_MS,
+		);
+
+		test(
+			"a tool forced although the sent list does not declare it is neither forced nor followed by a request without tools",
+			async () => {
+				const { plugins } = harness();
+				const { before, after } = await shapeRequest("shape-forced", {
+					extensions: [path.join(plugins, "shape-tool.ts"), path.join(plugins, "late-tool.ts"), SYSTEM_PROMPT_REPLACE],
+					driverSteps: [
+						{ kind: "prompt", text: "/force:harness_shape first forced" },
+						{ kind: "prompt", text: "/force:harness_late second forced" },
+					],
+					rules: [
+						{
+							when: { kind: "turnIndex", equals: 0 },
+							action: { kind: "emit_tool_calls", calls: [{ name: "harness_shape", args: { width: "wide" } }] },
+						},
+						{
+							when: { kind: "containsText", text: "second forced", scope: "last-message" },
+							times: 1,
+							action: { kind: "emit_tool_calls", calls: [{ name: "bash", args: { command: "printf free" } }] },
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				});
+				const requests = after.snapshots.map((entry) => entry.snapshot);
+				const undeclared = requests.filter((request) =>
+					matches({ kind: "containsText", text: "second forced", scope: "messages" }, request),
+				);
+				expect(sent(requests[0]).rawBodyBytes).toContain('"tool_choice":{"type":"tool","name":"harness_shape"');
+				expect(undeclared).toHaveLength(2);
+				for (const request of undeclared) {
+					expect(request.tools).toEqual(before.tools);
+					expect(request.rawBodyBytes).not.toMatch(/"tool_choice":\{"type":"(tool|none)"/);
+				}
+			},
+			REAL_OMP_TIMEOUT_MS,
+		);
+
+		test(
+			"keeps the sent list when the resumed session also has another tool, and tells both in one reminder",
+			async () => {
+				const { plugins } = harness();
+				const { before, after } = await shapeRequest("shape-late", {
+					extensions: [path.join(plugins, "shape-tool.ts"), path.join(plugins, "late-tool.ts"), SYSTEM_PROMPT_REPLACE],
+					driverSteps: [{ kind: "prompt", text: "second prompt" }],
+					rules: [
+						{
+							when: { kind: "turnIndex", equals: 0 },
+							action: { kind: "emit_tool_calls", calls: [{ name: "harness_late", args: {} }] },
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				});
+				const requests = after.snapshots.map((entry) => entry.snapshot);
+				expect(requests).toHaveLength(2);
+				for (const request of requests) expect(request.tools).toEqual(before.tools);
+				expect(checkPrefixTransition(before, sent(requests[0]), "strict-append")).toBeUndefined();
+				expect(after.prefixViolations).toEqual([]);
+				const told = sent(requests[1]).messages.filter((message) => message.rawJson.includes("Tool `harness_late` is available"));
+				expect(told).toHaveLength(1);
+				expect(told[0]?.rawJson).toContain("harness_depth");
+				expect(matches({ kind: "containsText", text: "once the next context refresh", scope: "messages" }, sent(requests[1]))).toBe(false);
+				expect(after.toolResults.map((result) => [result.toolName, result.isError])).toEqual([["harness_late", false]]);
 			},
 			REAL_OMP_TIMEOUT_MS,
 		);

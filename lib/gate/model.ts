@@ -82,6 +82,7 @@ export type GateFailure =
 	| { readonly kind: "unordered-active-tools"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "dynamic-system-prompt"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "direct-set-system-prompt"; readonly file: string; readonly line: number; readonly text: string }
+	| { readonly kind: "direct-set-wire-tools"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "unexempted-context-hook"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "unexempted-wire-request-override"; readonly file: string; readonly line: number; readonly text: string }
 	| { readonly kind: "unpaired-stream-override"; readonly file: string; readonly line: number; readonly text: string }
@@ -129,7 +130,7 @@ export type GateFailure =
 	| { readonly kind: "orphan-exempt-coverage"; readonly cover: ExemptCoverage }
 	| { readonly kind: "invalid-exempt-coverage"; readonly reason: string };
 
-export type CachePrefixRule = "system-prompt" | "context-mutation" | "wire-request";
+export type CachePrefixRule = "context-mutation" | "wire-request";
 
 export type ExemptCoverage = {
 	readonly file: string;
@@ -223,6 +224,7 @@ export function stageOf(failure: Failure): Stage {
 		case "unordered-active-tools":
 		case "dynamic-system-prompt":
 		case "direct-set-system-prompt":
+		case "direct-set-wire-tools":
 		case "unexempted-context-hook":
 		case "unexempted-wire-request-override":
 		case "unpaired-stream-override":
@@ -316,9 +318,11 @@ export function describeFailure(failure: Failure): string {
 		case "unordered-active-tools":
 			return `${failure.file}:${failure.line}: unordered-active-tools: '${failure.text}' passes names that do not come from canonicalToolOrder(...)`;
 		case "dynamic-system-prompt":
-			return `${failure.file}:${failure.line}: dynamic-system-prompt: the before_agent_start handler '${failure.text}' can return systemPrompt, which rewrites the cached prefix; deliver the change through a delta stream, or mark the call or return with '// CACHE-PREFIX-EXEMPT(system-prompt): <reason>'`;
+			return `${failure.file}:${failure.line}: dynamic-system-prompt: the before_agent_start handler '${failure.text}' can return systemPrompt; only src/request-head.ts writes the system prompt, so register the change with registerPromptRewrite`;
 		case "direct-set-system-prompt":
-			return `${failure.file}:${failure.line}: direct-set-system-prompt: '${failure.text}' replaces the system prompt; mark it with '// CACHE-PREFIX-EXEMPT(system-prompt): <reason>' if the prefix change is intended`;
+			return `${failure.file}:${failure.line}: direct-set-system-prompt: '${failure.text}' replaces the system prompt; only src/request-head.ts writes it, so register the change with registerPromptRewrite`;
+		case "direct-set-wire-tools":
+			return `${failure.file}:${failure.line}: direct-set-wire-tools: '${failure.text}' replaces the tool declarations a request sends; only src/request-head.ts writes them`;
 		case "unexempted-context-hook":
 			return `${failure.file}:${failure.line}: unexempted-context-hook: the context handler '${failure.text}' can rewrite message history ahead of the cached tail; mark it with '// CACHE-PREFIX-EXEMPT(context-mutation): <reason>'`;
 		case "unexempted-wire-request-override":

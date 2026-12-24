@@ -3,18 +3,15 @@ import { type BinaryExpression, type CallExpression, type Node, type SourceFile,
 import {
 	isArrowFunction,
 	isBinaryExpression,
-	isBlock,
 	isCallExpression,
 	isElementAccessExpression,
 	isFunctionExpression,
-	isFunctionLikeDeclaration,
 	isIdentifier,
 	isNoSubstitutionTemplateLiteral,
 	isObjectLiteralExpression,
 	isParenthesizedExpression,
 	isPropertyAccessExpression,
 	isPropertyAssignment,
-	isReturnStatement,
 	isShorthandPropertyAssignment,
 	isStringLiteral,
 	isTemplateHead,
@@ -33,6 +30,7 @@ type CachePrefixFailure = Extract<
 			| "unordered-active-tools"
 			| "dynamic-system-prompt"
 			| "direct-set-system-prompt"
+			| "direct-set-wire-tools"
 			| "unexempted-context-hook"
 			| "unexempted-wire-request-override"
 			| "unpaired-stream-override"
@@ -60,7 +58,6 @@ const TEXT_LIMIT = 120;
 const SOURCED_REMINDER = /<system-reminder\b[^>]*\bsource\s*=/;
 
 const MARKERS: Readonly<Record<CachePrefixRule, RegExp>> = {
-	"system-prompt": /^CACHE-PREFIX-EXEMPT\(system-prompt\):\s*(\S.*)$/,
 	"context-mutation": /^CACHE-PREFIX-EXEMPT\(context-mutation\):\s*(\S.*)$/,
 	"wire-request": /^CACHE-PREFIX-EXEMPT\(wire-request\):\s*(\S.*)$/,
 };
@@ -69,6 +66,7 @@ const WATCHED_METHODS: Readonly<Record<string, true>> = {
 	setActiveTools: true,
 	setActiveToolsByName: true,
 	setSystemPrompt: true,
+	setWireTools: true,
 	on: true,
 	createDeltaStream: true,
 	afterTools: true,
@@ -80,6 +78,7 @@ type WireMember = "streamFn" | "buildSideRequestContext" | "convertMessagesToLlm
 
 const ACTIVE_TOOLS_HOME = /^(?:src|(?:.*\/)?omomp-shared)\/active-tools\.ts$/;
 const DELTA_HOME = /^(?:src|(?:.*\/)?omomp-shared)\/context-delta\.ts$/;
+const REQUEST_HEAD_HOME = /^(?:src|(?:.*\/)?omomp-shared)\/request-head\.ts$/;
 const COMPACT_HANDOFF_HOME = /^(?:src|(?:.*\/)?omomp-shared)\/compact-handoff\.ts$/;
 const PROTOCOL_REPLAY_HOME = /^lib\/harness\/trace-compiler\.ts$/;
 
@@ -123,30 +122,6 @@ function exempt(site: Site, rule: CachePrefixRule, marked: Marked): void {
 function fail(site: Site, kind: Exclude<CachePrefixFailure["kind"], "duplicate-delta-source">, at: Node): void {
 	const text = at.getText(site.file).replace(/\s+/g, " ").trim().slice(0, TEXT_LIMIT);
 	site.findings.failures.push({ kind, file: site.relative, line: lineOf(at), text });
-}
-
-function returnedExpressions(handler: Node): Node[] {
-	if (!isArrowFunction(handler) && !isFunctionExpression(handler)) return [];
-	const body = handler.body;
-	if (!isBlock(body)) return [body];
-	const found: Node[] = [];
-	const visit = (node: Node): void => {
-		if (isFunctionLikeDeclaration(node)) return;
-		if (isReturnStatement(node)) found.push(node);
-		node.forEachChild(visit);
-	};
-	body.forEachChild(visit);
-	return found;
-}
-
-function promptMarker(site: Site, call: CallExpression, handler: Node): Marked | undefined {
-	const onCall = marker(site, call, "system-prompt");
-	if (onCall !== undefined) return onCall;
-	for (const returned of returnedExpressions(handler)) {
-		const onReturn = marker(site, returned, "system-prompt");
-		if (onReturn !== undefined) return onReturn;
-	}
-	return undefined;
 }
 
 async function callsTurnStarted(project: TsProject, handler: Node): Promise<boolean> {
@@ -282,10 +257,8 @@ async function onCall(site: Site, project: TsProject, call: CallExpression, stat
 	if (event === undefined || handler === undefined) return;
 	switch (await project.stringLiteralType(event)) {
 		case "before_agent_start": {
-			if (!(await project.returnsProperty(handler, "systemPrompt"))) return;
-			const marked = promptMarker(site, call, handler);
-			if (marked === undefined) fail(site, "dynamic-system-prompt", call);
-			else exempt(site, "system-prompt", marked);
+			if (REQUEST_HEAD_HOME.test(site.relative) || !(await project.returnsProperty(handler, "systemPrompt"))) return;
+			fail(site, "dynamic-system-prompt", call);
 			return;
 		}
 		case "context": {
@@ -327,12 +300,12 @@ async function inspectCall(site: Site, project: TsProject, call: CallExpression,
 			if (!ordered) fail(site, "unordered-active-tools", call);
 			return;
 		}
-		case "setSystemPrompt": {
-			const marked = marker(site, call, "system-prompt");
-			if (marked === undefined) fail(site, "direct-set-system-prompt", call);
-			else exempt(site, "system-prompt", marked);
+		case "setSystemPrompt":
+			if (!REQUEST_HEAD_HOME.test(site.relative)) fail(site, "direct-set-system-prompt", call);
 			return;
-		}
+		case "setWireTools":
+			if (!REQUEST_HEAD_HOME.test(site.relative)) fail(site, "direct-set-wire-tools", call);
+			return;
 		case "on":
 			if (await hostMethod(project, callee, resolved, ["on", "registerTool"])) await onCall(site, project, call, state);
 			return;

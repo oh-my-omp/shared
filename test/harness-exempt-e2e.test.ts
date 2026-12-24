@@ -16,6 +16,7 @@ const TODO_MORE = path.join(OMOMP, "omp-todo-more", "index.ts");
 const FORK_TASK = path.join(SUBAGENT_MORE, "extensions", "fork-task", "index.ts");
 const USER_PROMPT_INJECT = path.join(SUBAGENT_MORE, "extensions", "user-prompt-inject", "index.ts");
 const REAL_OMP_TIMEOUT_MS = 90_000;
+const CALLS_UNDECLARED_TOOLS = "claude-opus-5-6";
 const SUMMARY_TEXT = "harness compact summary";
 const DEFAULT_REPLACE_MISS = /REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/;
 const NO_TITLE_MODEL = /title-generator: no title model found/;
@@ -65,6 +66,10 @@ function everyCarries(entries: readonly PolicedSnapshot[], predicate: Predicate)
 	return entries.length > 0 && entries.every((entry) => matches(predicate, entry.snapshot));
 }
 
+function headReminders({ messages }: PolicedSnapshot["snapshot"]): string[] {
+	return messages.filter((message) => message.rawJson.includes("omomp.shared/request-head")).map((message) => message.rawJson);
+}
+
 function strictAfterFirst(entries: readonly PolicedSnapshot[]): void {
 	expect(entries.length).toBeGreaterThanOrEqual(2);
 	expect(entries.slice(1).map((entry) => entry.policy)).toEqual(entries.slice(1).map(() => "strict-append"));
@@ -104,9 +109,7 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 			strictAfterFirst(main);
 			expect(main.length).toBeGreaterThanOrEqual(3);
 			expect(main.every((entry) => entry.snapshot.systemBlocks[0]?.startsWith(marker) === true)).toBe(true);
-			expect(main.some((entry) => matches({ kind: "hasSystemReminder", source: "omp-config/system-prompt-replace" }, entry.snapshot))).toBe(
-				false,
-			);
+			expect(main.some((entry) => matches({ kind: "hasSystemReminder", source: "omomp.shared/request-head" }, entry.snapshot))).toBe(false);
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
@@ -287,6 +290,7 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 			let compactSeq = 0;
 			const report = await run({
 				id: "exempt-fork-replica",
+				modelId: CALLS_UNDECLARED_TOOLS,
 				api: "anthropic-messages",
 				compaction: "provider-native",
 				extensions: [FORK_TASK, USER_PROMPT_INJECT],
@@ -377,11 +381,122 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 			if (parentForkRequest && childFirst) {
 				expect(checkPrefixTransition(parentForkRequest, childFirst, "strict-append")).toBeUndefined();
 			}
+			for (const { snapshot } of child.filter((entry) => !entry.snapshot.isCompaction)) {
+				expect(snapshot.systemBlocks).toEqual(parentForkRequest?.systemBlocks ?? []);
+				expect(snapshot.tools).toEqual(parentForkRequest?.tools ?? []);
+				expect(headReminders(snapshot)).toHaveLength(1);
+			}
 			const lastCompactAt = child.findLastIndex((entry) => entry.snapshot.isCompaction);
 			expect(lastCompactAt).toBeGreaterThanOrEqual(2);
 			expect(child.slice(lastCompactAt + 1).map((entry) => entry.policy)).toEqual(["reset-expected", "strict-append"]);
 			const waited = report.toolResults.find((result) => result.toolName === "wait");
 			expect(JSON.stringify(waited?.result)).toContain("fork done");
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"fork-task beside both prompt rewriters: the child keeps the parent's system prompt and tools, and is told its differences once",
+		async () => {
+			const cwd = await ownedCwd({ "REPLACE-SYSTEM-harness.yml": '- regex: "^[^\\\\n]+"\n  replace: "HARNESS-REPLACED-LINE"\n' });
+			await mkdir(path.join(cwd, ".omp", "agents"), { recursive: true });
+			await copyFile(path.join(SUBAGENT_MORE, "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
+			const forkChild = { kind: "containsText", text: 'cause="fork_task"', scope: "messages" } as const;
+			const report = await run({
+				id: "exempt-fork-beside-rewriters",
+				modelId: CALLS_UNDECLARED_TOOLS,
+				api: "anthropic-messages",
+				extensions: [TOOL_TOPICS, FORK_TASK, SYSTEM_PROMPT_REPLACE],
+				cwd,
+				session: "persisted",
+				settings: { inlineToolDescriptors: "on" },
+				allowedLogs: [NO_TITLE_MODEL, DEFAULT_REPLACE_MISS],
+				driverSteps: [
+					{ kind: "prompt", text: "warm parent turn" },
+					{ kind: "prompt", text: "fork please" },
+				],
+				rules: [
+					{
+						when: { kind: "containsText", text: "You check one dispatch", scope: "system" },
+						lane: "judge",
+						prefixPolicy: "reset-expected",
+						action: text("report-limit: false"),
+					},
+					{ when: forkChild, lane: "child", times: 1, action: bash("call-beside-1", "printf step-one") },
+					{
+						when: forkChild,
+						lane: "child",
+						action: { kind: "emit_tool_calls", calls: [{ id: "call-yield", name: "yield", args: { data: { report: "fork done" } } }] },
+					},
+					{
+						when: { kind: "containsText", text: "fork please", scope: "last-message" },
+						times: 1,
+						action: {
+							kind: "emit_tool_calls",
+							calls: [{ id: "call-fork", name: "fork_task", args: { context: "fork ctx", tasks: [{ task: "fork child marker" }] } }],
+						},
+					},
+					{
+						when: { kind: "lastToolResult", tool: "fork_task" },
+						action: { kind: "emit_tool_calls", calls: [{ id: "call-wait", name: "wait", args: {} }] },
+					},
+					{ when: { kind: "fallback" }, action: text("main ok") },
+				],
+			});
+			const parent = lane(report, "main")[1]?.snapshot;
+			const child = lane(report, "child").map((entry) => entry.snapshot);
+			const [first] = child;
+			if (parent === undefined || first === undefined) throw new Error("expected a parent request and a child request");
+			expect(child.length).toBeGreaterThanOrEqual(2);
+			expect(checkPrefixTransition(parent, first, "strict-append")).toBeUndefined();
+			for (const snapshot of child) {
+				expect(snapshot.systemBlocks).toEqual(parent.systemBlocks);
+				expect(snapshot.tools).toEqual(parent.tools);
+				expect(headReminders(snapshot)).toHaveLength(1);
+			}
+			expect(headReminders(first)[0]).toContain("Tool `yield` is available although the list does not declare it");
+			expect(headReminders(first)[0]).not.toContain("You are a fork of the agent");
+			const waited = report.toolResults.find((result) => result.toolName === "wait");
+			expect(JSON.stringify(waited?.result)).toContain("fork done");
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"fork-task on a model not known to call a tool its list does not declare: refused with a pointer to task",
+		async () => {
+			const cwd = await ownedCwd({});
+			const report = await run({
+				id: "exempt-fork-refused",
+				api: "anthropic-messages",
+				extensions: [FORK_TASK],
+				cwd,
+				session: "persisted",
+				allowedLogs: [NO_TITLE_MODEL, /fork_task: executing the conversation fork failed/],
+				driverSteps: [{ kind: "prompt", text: "fork please" }],
+				rules: [
+					{
+						when: { kind: "containsText", text: "You check one dispatch", scope: "system" },
+						lane: "judge",
+						prefixPolicy: "reset-expected",
+						action: text("report-limit: false"),
+					},
+					{
+						when: { kind: "containsText", text: "fork please", scope: "last-message" },
+						times: 1,
+						action: {
+							kind: "emit_tool_calls",
+							calls: [{ id: "call-fork", name: "fork_task", args: { context: "fork ctx", tasks: [{ task: "fork child marker" }] } }],
+						},
+					},
+					{ when: { kind: "fallback" }, action: text("main ok") },
+				],
+			});
+			const [refused] = report.toolResults;
+			const forked = { kind: "containsText", text: 'cause="fork_task"', scope: "messages" } as const;
+			expect(refused?.isError).toBe(true);
+			expect(JSON.stringify(refused?.result)).toContain("dispatch it with `task` instead");
+			expect(report.snapshots.some((entry) => matches(forked, entry.snapshot))).toBe(false);
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
