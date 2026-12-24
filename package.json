@@ -8,7 +8,7 @@
 		"lint": "biome check .",
 		"check": "bun run lint && bun run typecheck",
 		"format": "biome check --write .",
-		"test": "bun test --path-ignore-patterns '**/harness-*e2e.test.ts' --path-ignore-patterns '**/harness-ui-pty.test.ts' --path-ignore-patterns '**/harness-trace-replay-omp.test.ts'",
+		"test": "bun test --isolate --path-ignore-patterns '**/harness-*e2e.test.ts' --path-ignore-patterns '**/harness-ui-pty.test.ts' --path-ignore-patterns '**/harness-trace-replay-omp.test.ts'",
 		"verify": "bun verify.ts ."
 	},
 	"devDependencies": {

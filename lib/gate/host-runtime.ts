@@ -1,19 +1,63 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import type { HostRuntimeCount, ImportSite, MemberAccess, MemberPlacement, UpstreamFailure, ValueKind } from "./model.ts";
+import { z } from "@oh-my-pi/omptype/zod";
 
-export type RuntimeExport = { readonly site: ImportSite; readonly module: string; readonly symbol: string; readonly kind: ValueKind };
+const importSite = z.object({ file: z.string(), line: z.number(), specifier: z.string() });
+const valueKind = z.enum(["class", "function", "value"]);
+const memberPlacement = z.enum(["prototype", "static"]);
+const memberAccess = z.enum(["method", "accessor"]);
 
-export type RuntimeMember = {
-	readonly file: string;
-	readonly line: number;
-	readonly module: string;
-	readonly exportName: string;
-	readonly owner: string;
-	readonly member: string;
-	readonly placement: MemberPlacement;
-	readonly access: MemberAccess;
-};
+const runtimeExport = z.object({ site: importSite, module: z.string(), symbol: z.string(), kind: valueKind });
+
+const runtimeMember = z.object({
+	file: z.string(),
+	line: z.number(),
+	module: z.string(),
+	exportName: z.string(),
+	owner: z.string(),
+	member: z.string(),
+	placement: memberPlacement,
+	access: memberAccess,
+});
+
+export const reflectionRequest = z.object({ root: z.string(), exports: z.array(runtimeExport), members: z.array(runtimeMember) });
+
+const runtimeFailure = z.union([
+	z.object({ kind: z.literal("runtime-unloadable"), site: importSite, module: z.string(), reason: z.string() }),
+	z.object({ kind: z.literal("runtime-export-missing"), site: importSite, module: z.string(), symbol: z.string() }),
+	z.object({
+		kind: z.literal("runtime-export-kind"),
+		site: importSite,
+		module: z.string(),
+		symbol: z.string(),
+		declared: valueKind,
+		found: z.string(),
+	}),
+	z.object({
+		kind: z.literal("runtime-member-missing"),
+		site: importSite,
+		module: z.string(),
+		owner: z.string(),
+		member: z.string(),
+		placement: memberPlacement,
+		access: memberAccess,
+	}),
+]);
+
+const reflection = z.object({
+	failures: z.array(runtimeFailure),
+	count: z.object({ exports: z.number(), members: z.number() }),
+});
+
+export type RuntimeExport = z.infer<typeof runtimeExport>;
+
+export type RuntimeMember = z.infer<typeof runtimeMember>;
+
+type ReflectionRequest = z.infer<typeof reflectionRequest>;
+
+type RuntimeFailure = z.infer<typeof runtimeFailure>;
+
+type Reflection = z.infer<typeof reflection>;
 
 type Loaded = { readonly ok: true; readonly namespace: object } | { readonly ok: false; readonly reason: string };
 
@@ -25,6 +69,7 @@ type Read =
 const DECLARATION_FILE = /\.d\.([cm]?)ts$/;
 const HOST_DECLARATION = /\/node_modules\/(@oh-my-pi\/[^/]+)\/(?:dist\/types\/|dist\/|src\/)?(.+?)\.d\.[cm]?ts$/;
 const CLASS_SOURCE = /^class\b/;
+const REFLECTION_PROCESS = path.join(import.meta.dir, "host-runtime-process.ts");
 
 export function runtimeModuleOf(declarationFile: string, root: string): string | undefined {
 	const declaration = DECLARATION_FILE.exec(declarationFile);
@@ -62,7 +107,7 @@ function describeValue(value: unknown): string {
 	return typeof value.prototype === "object" ? "a constructor function" : "a function that is not a constructor";
 }
 
-function holds(kind: ValueKind, value: unknown): boolean {
+function holds(kind: RuntimeExport["kind"], value: unknown): boolean {
 	switch (kind) {
 		case "class":
 			return typeof value === "function" && typeof value.prototype === "object";
@@ -88,11 +133,28 @@ function hasMember(start: unknown, member: RuntimeMember): boolean {
 	return false;
 }
 
-export async function checkHostRuntime(input: {
-	readonly root: string;
-	readonly exports: readonly RuntimeExport[];
-	readonly members: readonly RuntimeMember[];
-}): Promise<{ readonly failures: UpstreamFailure[]; readonly count: Omit<HostRuntimeCount, "unlocated"> }> {
+export async function checkHostRuntime(request: ReflectionRequest): Promise<Reflection> {
+	if (request.exports.length === 0 && request.members.length === 0) return { failures: [], count: { exports: 0, members: 0 } };
+	const answer = Promise.withResolvers<unknown>();
+	const child = Bun.spawn([process.execPath, REFLECTION_PROCESS], {
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "pipe",
+		ipc: (message: unknown) => answer.resolve(message),
+	});
+	const ended = Promise.all([child.exited, new Response(child.stderr).text()]).then(([code, stderr]): never => {
+		throw new Error(`host runtime reflection ended with exit ${code} and no result: ${stderr.trim()}`);
+	});
+	try {
+		child.send(request);
+		return reflection.parse(await Promise.race([answer.promise, ended]));
+	} finally {
+		ended.catch(() => undefined);
+		child.kill();
+	}
+}
+
+export async function reflectHostRuntime(input: ReflectionRequest): Promise<Reflection> {
 	const loads = new Map<string, Promise<Loaded>>();
 	const load = (module: string): Promise<Loaded> => {
 		const cached = loads.get(module);
@@ -108,7 +170,7 @@ export async function checkHostRuntime(input: {
 		const relative = path.relative(input.root, module).split(path.sep).join("/");
 		return relative.startsWith("../") ? module : relative;
 	};
-	const failures: UpstreamFailure[] = [];
+	const failures: RuntimeFailure[] = [];
 	const exported = new Set<string>();
 	for (const entry of input.exports) {
 		exported.add(`${entry.module}\u0000${entry.symbol}`);

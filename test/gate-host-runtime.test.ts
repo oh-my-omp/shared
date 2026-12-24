@@ -29,7 +29,7 @@ write("node_modules/@oh-my-pi/pi-coding-agent/package.json", [
 write("node_modules/@oh-my-pi/pi-coding-agent/scripts/legacy-pi-virtual-module.ts", [
 	"export function collectBundledPiEntries() {",
 	"\treturn [",
-	...["@oh-my-pi/pi-drift", "@oh-my-pi/pi-drift/tools", "@oh-my-pi/pi-drift/broken"].map(
+	...["@oh-my-pi/pi-drift", "@oh-my-pi/pi-drift/tools", "@oh-my-pi/pi-drift/hooked", "@oh-my-pi/pi-drift/broken"].map(
 		(key) => `\t\t{ key: "${key}", importSpecifier: "${key}" },`,
 	),
 	"\t];",
@@ -44,6 +44,7 @@ write("node_modules/@oh-my-pi/pi-drift/package.json", [
 		exports: {
 			".": { types: "./lib/index.d.ts", import: "./lib/index.js" },
 			"./tools": { types: "./dist/types/tools.d.ts", import: "./src/tools.ts" },
+			"./hooked": { types: "./lib/hooked.d.ts", import: "./lib/hooked.js" },
 			"./broken": { types: "./lib/broken.d.ts", import: "./lib/broken.js" },
 		},
 	}),
@@ -122,6 +123,8 @@ write("node_modules/@oh-my-pi/pi-drift/src/tools.ts", [
 	"}",
 	"export class make {}",
 ]);
+write("node_modules/@oh-my-pi/pi-drift/lib/hooked.d.ts", ["export declare const hooked: boolean;"]);
+write("node_modules/@oh-my-pi/pi-drift/lib/hooked.js", ["globalThis.gateFixtureHostLoaded = true;", "export const hooked = true;"]);
 write("node_modules/@oh-my-pi/pi-drift/lib/broken.d.ts", ["export declare const ready: boolean;"]);
 write("node_modules/@oh-my-pi/pi-drift/lib/broken.js", [`throw new Error("broken at load");`]);
 
@@ -177,6 +180,8 @@ const BYPASS_LINES = [
 const BYPASS = write("src/bypass.ts", BYPASS_LINES);
 
 const BROKEN = write("src/broken.ts", [`import { ready } from "@oh-my-pi/pi-drift/broken";`, "export const isReady = ready;"]);
+
+const HOOKED = write("src/hooked.ts", [`import { hooked } from "@oh-my-pi/pi-drift/hooked";`, "export const isHooked = hooked;"]);
 
 const EVERY_SOURCE: OmpEntries = { kind: "every-source" };
 const host = openTsHost(root);
@@ -247,6 +252,13 @@ describe("host runtime reflection", () => {
 				`runtime-member-missing ${at(`session["reset"]`)} Session#reset (method)`,
 			].sort(),
 		);
+	});
+
+	test("reflecting on a host module leaves what it does while loading out of the gate's own process", async () => {
+		const result = await gated(HOOKED);
+		expect(result.failures.map(brief)).toEqual([]);
+		expect(result.hostRuntime.exports).toBe(1);
+		expect(Object.hasOwn(globalThis, "gateFixtureHostLoaded")).toBe(false);
 	});
 
 	test("a host module that throws while loading fails its import site with the load error", async () => {
