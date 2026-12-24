@@ -76,12 +76,21 @@ function fail(site: Site, construction: ToolEntryConstruction, reason: ToolEntry
 	site.failures.push({ kind: "tool-entry-bypass", file: site.file, line: lineOf(at), construction, reason, text });
 }
 
-export async function isEntryCall(project: TsProject, node: Node | undefined): Promise<boolean> {
-	if (node === undefined) return false;
+async function entryName(project: TsProject, node: Node | undefined): Promise<string | undefined> {
+	if (node === undefined) return undefined;
 	const call = skipParentheses(node);
-	if (!isCallExpression(call)) return false;
+	if (!isCallExpression(call)) return undefined;
 	const resolved = await project.resolvedSymbolName(call.expression);
-	return resolved?.name === "omompTool" && resolved.file !== undefined && ENTRY_HOME.test(resolved.file.split(path.sep).join("/"));
+	return resolved?.file !== undefined && ENTRY_HOME.test(resolved.file.split(path.sep).join("/")) ? resolved.name : undefined;
+}
+
+export async function isEntryCall(project: TsProject, node: Node | undefined): Promise<boolean> {
+	return (await entryName(project, node)) === "omompTool";
+}
+
+async function isRegisterEntryCall(project: TsProject, node: Node | undefined): Promise<boolean> {
+	const name = await entryName(project, node);
+	return name === "omompTool" || name === "nativeToolIncrement";
 }
 
 async function isHostRegisterTool(project: TsProject, reference: Node): Promise<boolean> {
@@ -103,7 +112,7 @@ async function checkRegisterUse(project: TsProject, site: Site, reference: Node,
 	const parent = top.parent;
 	if (parent === undefined) return;
 	if (isCallExpression(parent) && parent.expression === top) {
-		if (!(await isEntryCall(project, parent.arguments[0]))) fail(site, REGISTER_TOOL, "argument-not-wrapped", parent);
+		if (!(await isRegisterEntryCall(project, parent.arguments[0]))) fail(site, REGISTER_TOOL, "argument-not-wrapped", parent);
 		return;
 	}
 	if (inspectionOnly(parent, top)) return;

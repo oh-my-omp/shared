@@ -1,0 +1,8 @@
+{
+	"name": "session-tool-topics-fixture",
+	"private": true,
+	"type": "module",
+	"omp": {
+		"extensions": ["./index.ts"]
+	}
+}

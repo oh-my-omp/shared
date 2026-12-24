@@ -23,6 +23,21 @@ write("omomp-shared/tool-entry.ts", [
 	"export function omompTool<Definition>(definition: Definition): Definition {",
 	"\treturn definition;",
 	"}",
+	"export function nativeToolIncrement<Definition>(session: object, owner: string, name: string, increment: Definition): Definition {",
+	"\treturn increment;",
+	"}",
+]);
+
+const INCREMENT = write("increment.ts", [
+	`import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";`,
+	`import { nativeToolIncrement } from "./omomp-shared/tool-entry.ts";`,
+	`declare const session: object;`,
+	`declare const definition: Parameters<ExtensionAPI["registerTool"]>[0];`,
+	`export default function plugin(pi: ExtensionAPI): void {`,
+	`	pi.registerTool(nativeToolIncrement(session, "owner", "bash", definition));`,
+	`	pi.registerTool(definition);`,
+	`}`,
+	`export const seat = { customTools: [nativeToolIncrement(session, "owner", "bash", definition)] };`,
 ]);
 
 const REGISTER = write("register.ts", [
@@ -128,6 +143,13 @@ describe("checkToolEntry", () => {
 			"seat.ts:13 customTools element-not-wrapped",
 			"seat.ts:14 customTools not-array-literal",
 			"seat.ts:16 customTools mutated",
+		]);
+	});
+
+	test("registerTool also takes a nativeToolIncrement call, and customTools does not", async () => {
+		expect(await bypasses([INCREMENT])).toEqual([
+			"increment.ts:7 registerTool argument-not-wrapped",
+			"increment.ts:9 customTools element-not-wrapped",
 		]);
 	});
 
