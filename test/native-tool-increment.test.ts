@@ -21,8 +21,11 @@ beforeAll(() => {
 	settings = Settings.isolated();
 });
 
-async function liveSession(): Promise<ToolSession & ToolTopicSession & { register(definition: object): void }> {
+type LiveSession = ToolSession & ToolTopicSession & { register(loadOrder: number, definition: object): void };
+
+async function liveSession(): Promise<LiveSession> {
 	const tools = new Map<string, Tool>();
+	const registrants = new Map<string, number>();
 	const session = {
 		cwd: process.cwd(),
 		hasUI: false,
@@ -31,8 +34,10 @@ async function liveSession(): Promise<ToolSession & ToolTopicSession & { registe
 		settings,
 		isToolActive: (name: string) => tools.has(name),
 		getToolByName: (name: string) => tools.get(name),
-		register: (definition: object) => {
+		register: (loadOrder: number, definition: object) => {
 			const tool: Tool = Object(definition);
+			if (loadOrder < (registrants.get(tool.name) ?? 0)) return;
+			registrants.set(tool.name, loadOrder);
 			tools.set(tool.name, wrapToolWithMetaNotice(tool));
 		},
 	};
@@ -144,7 +149,7 @@ test("omp caps a large result of the increment's own execute, as it does for any
 	expect(copied).toBe(await size(omompTool({ name: "read", label: "Own", description: "Own.", parameters: CALL_FIELDS, execute })));
 });
 
-test("topics of the increment follow the native and added ones, and its description lists only its own", async () => {
+test("topics of the increment follow the native ones, before the added ones, and its description lists only its own", async () => {
 	const session = await liveSession();
 	addSessionToolTopics(session, OWNER_B, [{ tool: "read", topic: "added", title: "Added", when: "in a test", body: "added body" }]);
 	const description = `Short.\n\n${TOPIC_INDEX_HEADER}\n- \`help://read/own\` — before a test\n- \`help://read/sources\` — never`;
@@ -154,7 +159,7 @@ test("topics of the increment follow the native and added ones, and its descript
 	} as const);
 	expect(() => copy.description).not.toThrow();
 	const topics = Reflect.get(copy, "docTopics").call(copy);
-	expect(Object.keys(topics)).toEqual(["sources", "urls", "added", "own"]);
+	expect(Object.keys(topics)).toEqual(["sources", "urls", "own", "added"]);
 	expect(topics.own).toBe("own body");
 	expect(topics.sources).not.toBe("hijack");
 });
@@ -162,16 +167,30 @@ test("topics of the increment follow the native and added ones, and its descript
 test("topics added to a registered copy survive the next owner's increment, until their owner withdraws them", async () => {
 	const session = await liveSession();
 	const names = () => Object.keys(session.getToolByName("read")?.docTopics?.() ?? {}).sort();
-	session.register(nativeToolIncrement(session, OWNER_A, "read", { docTopics: () => ({ alpha: "alpha body" }) }));
+	session.register(1, nativeToolIncrement(session, OWNER_A, "read", { docTopics: () => ({ alpha: "alpha body" }) }));
 	addSessionToolTopics(session, "tests/topics", [{ tool: "read", topic: "added", title: "Added", when: "in a test", body: "added body" }]);
-	session.register(nativeToolIncrement(session, OWNER_B, "read", { docTopics: () => ({ beta: "beta body", added: "hijack" }) }));
+	session.register(2, nativeToolIncrement(session, OWNER_B, "read", { docTopics: () => ({ beta: "beta body" }) }));
 	expect(names()).toEqual(["added", "alpha", "beta", "sources", "urls"]);
-	expect(session.getToolByName("read")?.docTopics?.().added).toBe("added body");
-	session.register(nativeToolIncrement(session, OWNER_A, "read", { docTopics: () => ({ renamed: "alpha body" }) }));
-	session.register(nativeToolIncrement(session, OWNER_B, "read", { label: "Beta" }));
-	expect(names()).toEqual(["added", "renamed", "sources", "urls"]);
 	addSessionToolTopics(session, "tests/topics", []);
-	expect(names()).toEqual(["renamed", "sources", "urls"]);
+	expect(names()).toEqual(["alpha", "beta", "sources", "urls"]);
+});
+
+test("an owner's new topics replace its earlier ones, though another owner's copy stays the live tool", async () => {
+	const session = await liveSession();
+	const topics = () => session.getToolByName("read")?.docTopics?.() ?? {};
+	const declare = (own: Record<string, string>) => {
+		session.register(1, nativeToolIncrement(session, OWNER_A, "read", { docTopics: () => own }));
+		session.register(2, nativeToolIncrement(session, OWNER_B, "read", { docTopics: () => ({ beta: "beta body" }) }));
+		addSessionToolTopics(session, "tests/topics", [
+			{ tool: "read", topic: "added", title: "Added", when: "in a test", body: "added body" },
+		]);
+	};
+	declare({ alpha: "first" });
+	declare({ renamed: "other" });
+	expect(Object.keys(topics()).sort()).toEqual(["added", "beta", "renamed", "sources", "urls"]);
+	declare({ alpha: "second" });
+	expect(Object.keys(topics()).sort()).toEqual(["added", "alpha", "beta", "sources", "urls"]);
+	expect(topics().alpha).toBe("second");
 });
 
 test("a description that breaks the omompTool rules, and a tool the session lacks, are refused", async () => {

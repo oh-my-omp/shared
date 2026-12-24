@@ -22,7 +22,7 @@ A string field whose value must reach the tool exactly as the model wrote it —
 `nativeToolIncrement(session, owner, name, increment)` is the entry for a tool that adds to one the session already has: `pi.registerTool(nativeToolIncrement(session, "<plugin>", "bash", { … }))` from `session_start`, with the calling agent's session. `increment` names only what changes; everything else — parameters, a long native description, approval, render hooks, topics — is the live tool's own. Increments of several owners on one tool add up, the later one winning a field both name. To add only topics, use [`addSessionToolTopics`](#internal-urlts-topics-for-existing-tools), which leaves the tool definition alone. A plugin that defines a tool's whole parameter set itself registers it with `omompTool`.
 
 - **Execution:** without an `execute`, a call runs omp's built-in tool through `ctx.invokeTool`. An `execute` can handle some calls and pass the rest to `ctx.invokeTool`. One owner per tool and session may declare `execute`; a second one throws, naming both.
-- **Topics:** `docTopics` adds to the native topics, which come first and keep their bodies when a name is taken.
+- **Topics:** `help://<tool>` lists the native topics, then each owner's current `docTopics`, then the ones added with `addSessionToolTopics`; when a name is taken, the earlier one keeps its body.
 - **Description and parameters:** a `description` in the increment passes the same check as in `omompTool`, against the increment's own topics; `parameters` in the increment get the same empty-value handling as in `omompTool`.
 - **What omp changes on registration:** omp treats the copy as an extension's tool. It moves after the built-in ones in the tool list, once, at session start; a tool without render hooks of its own (every built-in one) draws the generic card unless the increment brings `renderCall`/`renderResult`; and omp appends the built-in tool's delegation guidance to the description (`task` has one).
 - **Streaming:** the copy has no `openArgStream` and no `speculation`: omp keeps their state by tool call id, and `ctx.invokeTool` runs the built-in tool under another id.
@@ -39,7 +39,7 @@ The model-visible behaviour:
 `addSessionToolTopics(session, owner, docs)` adds `help://<tool>/<topic>` topics to tools the session already has, omp's own included. Call it from `session_start` with the session of the calling agent (`AgentRegistry.global().get(ctx.agent.id)?.session`, narrowed with the host's `isLocalAgentSession`), in main and sub sessions alike; it extends only those tools' `docTopics`, so omp's own `help://` serves the added topics and the tool definitions the model is sent stay the same.
 
 - **Order:** `help://<tool>` lists the tool's own topics first, then the added ones.
-- **Owner:** a later call by the same `owner` in the same session replaces the topics of its previous call; other owners' topics stay.
+- **Owner:** a later call by the same `owner` in the same session replaces the topics of its previous call; other owners' topics stay. Added topics belong to the session, so they stay when `nativeToolIncrement` copies the tool again.
 - **Result:** `rejectedTopics` names each topic whose name the tool already had, which keeps its existing body; `missingTools` names each tool the session does not have.
 
 ## Host test helpers
