@@ -142,6 +142,7 @@ export async function prepareAgentDir(provider: HarnessProvider, spec: ScenarioS
 		spelling: { autocomplete: "off" },
 		composer: { predictions: false },
 		models: { noSpotlight: true },
+		power: { sleepPrevention: "off" },
 		disabledProviders: DISCOVERY_DISABLED_PROVIDERS,
 		...spec.settings,
 		...(compactionMode === "provider-native" && spec.api === "anthropic-messages"
