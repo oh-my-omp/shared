@@ -480,8 +480,11 @@ interface IncrementLayer {
 	readonly execute: ExecuteTool | undefined;
 }
 
+type TopicSource = () => Readonly<Record<string, string>>;
+
 interface IncrementedTool {
 	readonly base: object;
+	readonly addedToCopies: TopicSource[];
 	readonly layers: Map<string, IncrementLayer>;
 }
 
@@ -522,7 +525,7 @@ function forwardedFields(base: object): PropertyDescriptorMap {
 	return fields;
 }
 
-function topicsWithNativeFirst(base: object, added: readonly (() => object)[]): Record<string, string> {
+function topicsWithNativeFirst(base: object, added: readonly TopicSource[]): Record<string, string> {
 	const native: unknown = Reflect.get(base, "docTopics");
 	const nativeTopics: unknown = typeof native === "function" ? native.call(base) : undefined;
 	const topics: Record<string, string> = {};
@@ -551,11 +554,26 @@ function incrementLayer<P extends ToolParameters>(name: string, increment: Nativ
 	};
 }
 
-function composedTool({ base, layers }: IncrementedTool, name: string): object {
+function topicSources({ addedToCopies, layers }: IncrementedTool): TopicSource[] {
+	return [...addedToCopies, ...[...layers.values()].flatMap((layer) => layer.topics ?? [])];
+}
+
+function keepTopicsAddedTo(live: object, tool: IncrementedTool): void {
+	const known = new Set(Object.keys(topicsWithNativeFirst(tool.base, topicSources(tool))));
+	const added: TopicSource = () => {
+		const topics = topicsWithNativeFirst(live, []);
+		for (const topic of known) delete topics[topic];
+		return topics;
+	};
+	if (Object.keys(added()).length > 0) tool.addedToCopies.push(added);
+}
+
+function composedTool(tool: IncrementedTool, name: string): object {
+	const { base, layers } = tool;
 	const ordered = [...layers.values()];
 	const parse = ordered.findLast((layer) => layer.parse !== undefined)?.parse;
 	const declared = ordered.find((layer) => layer.execute !== undefined)?.execute;
-	const topics = ordered.flatMap((layer) => layer.topics ?? []);
+	const topics = topicSources(tool);
 	const execute: ExecuteTool = async (toolCallId, params, signal, onUpdate, ctx) => {
 		const parsed = parse === undefined ? params : parse(toolCallId, params);
 		if (declared !== undefined) return declared(toolCallId, parsed, signal, onUpdate, ctx);
@@ -578,12 +596,9 @@ export function nativeToolIncrement<P extends ToolParameters>(
 	increment: NativeToolIncrement<P>,
 ): ToolDefinition<P> {
 	const increments = incrementsOf(session);
-	let tool = increments.get(name);
-	if (tool === undefined) {
-		const base = session.getToolByName(name);
-		if (base === undefined) throw new Error(`nativeToolIncrement(${name}): the session has no tool of this name`);
-		tool = { base, layers: new Map() };
-	}
+	const live = session.getToolByName(name);
+	if (live === undefined) throw new Error(`nativeToolIncrement(${name}): the session has no tool of this name`);
+	const tool: IncrementedTool = increments.get(name) ?? { base: live, addedToCopies: [], layers: new Map() };
 	const layer = incrementLayer(name, increment);
 	if (layer.execute !== undefined) {
 		for (const [holder, { execute }] of tool.layers) {
@@ -592,6 +607,7 @@ export function nativeToolIncrement<P extends ToolParameters>(
 			}
 		}
 	}
+	keepTopicsAddedTo(live, tool);
 	tool.layers.set(owner, layer);
 	increments.set(name, tool);
 	return composedTool(tool, name) as ToolDefinition<P>;

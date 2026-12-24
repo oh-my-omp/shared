@@ -21,7 +21,7 @@ beforeAll(() => {
 	settings = Settings.isolated();
 });
 
-async function liveSession(): Promise<ToolSession & ToolTopicSession> {
+async function liveSession(): Promise<ToolSession & ToolTopicSession & { register(definition: object): void }> {
 	const tools = new Map<string, Tool>();
 	const session = {
 		cwd: process.cwd(),
@@ -31,6 +31,10 @@ async function liveSession(): Promise<ToolSession & ToolTopicSession> {
 		settings,
 		isToolActive: (name: string) => tools.has(name),
 		getToolByName: (name: string) => tools.get(name),
+		register: (definition: object) => {
+			const tool: Tool = Object(definition);
+			tools.set(tool.name, wrapToolWithMetaNotice(tool));
+		},
 	};
 	for (const name of ["read", "edit"] as const) {
 		const tool = await BUILTIN_TOOLS[name](session);
@@ -153,6 +157,21 @@ test("topics of the increment follow the native and added ones, and its descript
 	expect(Object.keys(topics)).toEqual(["sources", "urls", "added", "own"]);
 	expect(topics.own).toBe("own body");
 	expect(topics.sources).not.toBe("hijack");
+});
+
+test("topics added to a registered copy survive the next owner's increment, until their owner withdraws them", async () => {
+	const session = await liveSession();
+	const names = () => Object.keys(session.getToolByName("read")?.docTopics?.() ?? {}).sort();
+	session.register(nativeToolIncrement(session, OWNER_A, "read", { docTopics: () => ({ alpha: "alpha body" }) }));
+	addSessionToolTopics(session, "tests/topics", [{ tool: "read", topic: "added", title: "Added", when: "in a test", body: "added body" }]);
+	session.register(nativeToolIncrement(session, OWNER_B, "read", { docTopics: () => ({ beta: "beta body", added: "hijack" }) }));
+	expect(names()).toEqual(["added", "alpha", "beta", "sources", "urls"]);
+	expect(session.getToolByName("read")?.docTopics?.().added).toBe("added body");
+	session.register(nativeToolIncrement(session, OWNER_A, "read", { docTopics: () => ({ renamed: "alpha body" }) }));
+	session.register(nativeToolIncrement(session, OWNER_B, "read", { label: "Beta" }));
+	expect(names()).toEqual(["added", "renamed", "sources", "urls"]);
+	addSessionToolTopics(session, "tests/topics", []);
+	expect(names()).toEqual(["renamed", "sources", "urls"]);
 });
 
 test("a description that breaks the omompTool rules, and a tool the session lacks, are refused", async () => {
