@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { extractToolManifest, reconcileManifestWithWire, type ToolManifest } from "../lib/harness/manifest.ts";
 import { runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
+import { checkPrefixTransition } from "../lib/harness/prefix-oracle.ts";
 import { type HarnessProvider, startHarnessProvider } from "../lib/harness/provider-server.ts";
 import { type DriverStep, matches, type RpcScenarioSpec } from "../lib/harness/scenario.ts";
 import { createTriggerKit, TriggerSchemaError } from "../lib/harness/trigger-gen.ts";
@@ -51,6 +52,16 @@ const PLUGIN_SOURCES = {
 		"\t});",
 		"}",
 	],
+	"wake.ts": [
+		"export default function wake(pi) {",
+		'\tpi.registerCommand("harness-wake", {',
+		'\t\tdescription: "Start a turn without a user prompt",',
+		"\t\thandler: async () => {",
+		'\t\t\tpi.sendMessage({ customType: "harness-wake", content: "wake up", display: false, attribution: "agent" }, { triggerTurn: true });',
+		"\t\t},",
+		"\t});",
+		"}",
+	],
 	"compaction-ttl-tamper.ts": [
 		'import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";',
 		'import { cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/settings";',
@@ -81,9 +92,13 @@ function reported(report: ScenarioReport): string {
 	return JSON.stringify({ id: report.id, durationMs: report.durationMs, requests: report.snapshots.length, hits: report.ruleHits });
 }
 
-function systemOf(snapshot: WireRequestSnapshot | undefined): readonly string[] {
+function sent(snapshot: WireRequestSnapshot | undefined): WireRequestSnapshot {
 	if (snapshot === undefined) throw new Error("scenario issued fewer requests than expected");
-	return snapshot.systemBlocks;
+	return snapshot;
+}
+
+function systemOf(snapshot: WireRequestSnapshot | undefined): readonly string[] {
+	return sent(snapshot).systemBlocks;
 }
 
 beforeAll(async () => {
@@ -196,7 +211,7 @@ describe("fast E2E against real omp --mode rpc", () => {
 					id: `omp-config-todo-anthropic-native-compact-${id}`,
 					api: "anthropic-messages",
 					compaction: "provider-native",
-					extensions: [SYSTEM_PROMPT_REPLACE, APPEND_SYSTEM_MODEL, TOOL_TOPICS, TODO_ENTRY],
+					extensions: [APPEND_SYSTEM_MODEL, TOOL_TOPICS, TODO_ENTRY, SYSTEM_PROMPT_REPLACE],
 					settings: {
 						inlineToolDescriptors: "on",
 						providers: { cacheRetention: "long" },
@@ -238,6 +253,211 @@ describe("fast E2E against real omp --mode rpc", () => {
 			REAL_OMP_TIMEOUT_MS,
 		);
 	}
+});
+
+describe("a base prompt that changes between prompts", () => {
+	test(
+		"omp-config system-prompt-replace keeps the system prompt of the last request and sends the change as a reminder",
+		async () => {
+			const { provider, plugins } = harness();
+			const report = await runOmpScenario(provider, {
+				id: "omp-config-base-change",
+				api: "anthropic-messages",
+				extensions: [path.join(plugins, "system-tamper.ts"), SYSTEM_PROMPT_REPLACE],
+				allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+				driverSteps: [
+					{ kind: "prompt", text: "first prompt" },
+					{ kind: "prompt", text: "second prompt" },
+					{ kind: "prompt", text: "third prompt" },
+				],
+				rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
+			});
+			console.info(reported(report));
+			clean(report);
+			expect(report.prefixViolations).toEqual([]);
+			const [first, second, third] = report.snapshots.map((entry) => entry.snapshot);
+			if (first === undefined || second === undefined || third === undefined) throw new Error("expected three requests");
+			expect(systemOf(second)).toEqual(systemOf(first));
+			expect(systemOf(third)).toEqual(systemOf(first));
+			const change = { kind: "containsText", text: TAMPER_MARK, scope: "messages" } as const;
+			expect(matches(change, first)).toBe(false);
+			expect(matches(change, second)).toBe(true);
+			expect(third.messages.filter((message) => message.rawJson.includes(TAMPER_MARK))).toHaveLength(1);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+});
+
+describe("a base prompt omp renders again", () => {
+	const REPLACED = "HARNESS-REPLACED-LINE";
+	const RULE_FILE = `- regex: "^[^\\\\n]+"\n  replace: "${REPLACED}"\n`;
+	const allowedLogs = [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/];
+	let project = "";
+
+	async function describeSkill(description: string): Promise<void> {
+		await writeFile(path.join(project, "skills", "harness", "SKILL.md"), `---\nname: harness\ndescription: ${description}\n---\nbody\n`);
+	}
+
+	const settings = (): Readonly<Record<string, unknown>> => ({
+		inlineToolDescriptors: "on",
+		skills: { enabled: true, customDirectories: [path.join(project, "skills")] },
+	});
+
+	beforeAll(async () => {
+		project = await mkdtemp("/tmp/omomp-harness-rebuild-");
+		await mkdir(path.join(project, "skills", "harness"), { recursive: true });
+		await mkdir(path.join(project, "work"), { recursive: true });
+		await writeFile(path.join(project, "work", "REPLACE-SYSTEM-harness.yml"), RULE_FILE);
+	});
+
+	afterAll(async () => {
+		await rm(project, { recursive: true, force: true });
+	});
+
+	test(
+		"a session resumed after a skill description changed keeps the system prompt it was sent with on every later prompt",
+		async () => {
+			const { provider } = harness();
+			const sessions = path.join(project, "sessions");
+			const spec = (id: string, prompts: readonly string[]): RpcScenarioSpec => ({
+				id,
+				api: "anthropic-messages",
+				extensions: [TOOL_TOPICS, SYSTEM_PROMPT_REPLACE],
+				cwd: path.join(project, "work"),
+				session: "persisted",
+				settings: settings(),
+				allowedLogs,
+				driverSteps: prompts.map((text) => ({ kind: "prompt", text })),
+				rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
+			});
+			await describeSkill("OLD-DESCRIPTION");
+			const before = await runOmpScenario(provider, spec("resume-before", ["first prompt"]), { extraArgs: ["--session-dir", sessions] });
+			await describeSkill("NEW-DESCRIPTION");
+			const after = await runOmpScenario(provider, spec("resume-after", ["second prompt", "third prompt"]), {
+				extraArgs: ["--session-dir", sessions, "--continue"],
+			});
+			console.info(reported(before), reported(after));
+			clean(before);
+			clean(after);
+			const last = before.snapshots.at(-1)?.snapshot;
+			const [second, third] = after.snapshots.map((entry) => entry.snapshot);
+			if (last === undefined || second === undefined || third === undefined) throw new Error("expected three requests");
+			expect(systemOf(last).join("\n")).toContain("OLD-DESCRIPTION");
+			expect(checkPrefixTransition(last, second, "strict-append")).toBeUndefined();
+			expect(after.prefixViolations).toEqual([]);
+			expect(matches({ kind: "containsText", text: "NEW-DESCRIPTION", scope: "messages" }, third)).toBe(true);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"a prompt after a resumed session first went on without one keeps the system prompt that turn was sent with",
+		async () => {
+			const { provider, plugins } = harness();
+			const sessions = path.join(project, "sessions-woken");
+			const spec = (id: string, driverSteps: readonly DriverStep[]): RpcScenarioSpec => ({
+				id,
+				api: "anthropic-messages",
+				extensions: [path.join(plugins, "wake.ts"), TOOL_TOPICS, SYSTEM_PROMPT_REPLACE],
+				cwd: path.join(project, "work"),
+				session: "persisted",
+				settings: settings(),
+				allowedLogs,
+				driverSteps,
+				rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
+			});
+			await describeSkill("OLD-DESCRIPTION");
+			clean(
+				await runOmpScenario(provider, spec("wake-before", [{ kind: "prompt", text: "first prompt" }]), {
+					extraArgs: ["--session-dir", sessions],
+				}),
+			);
+			await describeSkill("NEW-DESCRIPTION");
+			const woken = await runOmpScenario(
+				provider,
+				spec("wake-after", [
+					{ kind: "command", command: "/harness-wake" },
+					{ kind: "await_rule", rule: 0 },
+					{ kind: "wait", ms: 1_000 },
+					{ kind: "prompt", text: "next prompt" },
+					{ kind: "prompt", text: "last prompt" },
+				]),
+				{ extraArgs: ["--session-dir", sessions, "--continue"] },
+			);
+			console.info(reported(woken));
+			clean(woken);
+			expect(woken.snapshots).toHaveLength(3);
+			expect(matches({ kind: "containsText", text: "next prompt", scope: "messages" }, sent(woken.snapshots[0]?.snapshot))).toBe(false);
+			expect(woken.prefixViolations).toEqual([]);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"the prompt after a turn that compacted midway keeps the system prompt that turn went on with",
+		async () => {
+			const { provider } = harness();
+			await describeSkill("OLD-DESCRIPTION");
+			const skillFile = path.join(project, "skills", "harness", "SKILL.md");
+			const report = await runOmpScenario(provider, {
+				id: "compact-midway",
+				api: "anthropic-messages",
+				compaction: "provider-native",
+				extensions: [TOOL_TOPICS, SYSTEM_PROMPT_REPLACE],
+				cwd: path.join(project, "work"),
+				settings: {
+					...settings(),
+					providers: { cacheRetention: "long" },
+					compaction: { enabled: true, asyncEnabled: false, keepRecentTokens: 1, methodOrder: ["remote"], thresholdTokens: 60_000 },
+				},
+				allowedLogs,
+				driverSteps: [
+					{ kind: "prompt", text: "long turn" },
+					{ kind: "prompt", text: "next prompt" },
+				],
+				rules: [
+					{
+						when: { kind: "isCompaction" },
+						prefixPolicy: "compaction-prefix",
+						action: { kind: "emit_anthropic_compaction", content: SUMMARY_TEXT, signature: "sig_midway" },
+					},
+					{
+						when: { kind: "turnIndex", equals: 0 },
+						action: {
+							kind: "emit_tool_calls",
+							calls: [
+								{
+									id: "call-long",
+									name: "bash",
+									args: { command: `sed -i.bak s/OLD-DESCRIPTION/NEW-DESCRIPTION/ '${skillFile}'; : ${"x ".repeat(30_000)}` },
+								},
+							],
+						},
+					},
+					{
+						when: { kind: "turnIndex", equals: 1 },
+						action: {
+							kind: "emit_tool_calls",
+							calls: [{ id: "call-over", name: "bash", args: { command: `printf over-step; : ${"y ".repeat(20_000)}` } }],
+						},
+					},
+					{
+						when: { kind: "containsText", text: SUMMARY_TEXT, scope: "messages" },
+						prefixPolicy: "reset-expected",
+						times: 1,
+						action: { kind: "emit_text", text: "resumed" },
+					},
+					{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+				],
+			});
+			console.info(reported(report));
+			clean(report);
+			expect(report.snapshots.filter((entry) => entry.snapshot.isCompaction)).toHaveLength(1);
+			expect(report.snapshots.at(-1)?.policy).toBe("strict-append");
+			expect(report.prefixViolations).toEqual([]);
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
 });
 
 describe("prefix oracle catches real tampering", () => {
