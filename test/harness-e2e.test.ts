@@ -62,6 +62,24 @@ const PLUGIN_SOURCES = {
 		"\t});",
 		"}",
 	],
+	"shape-tool.ts": [
+		'import { readFileSync } from "node:fs";',
+		'import path from "node:path";',
+		'import { z } from "@oh-my-pi/pi-coding-agent";',
+		"export default function shapeTool(pi) {",
+		'\tconst fields = readFileSync(path.join(import.meta.dir, "shape-fields.txt"), "utf8").trim().split(",");',
+		"\tconst parameters = z.object(Object.fromEntries(fields.map((field) => [field, z.string().optional()])));",
+		'\tconst execute = async (_id, args) => ({ content: [{ type: "text", text: JSON.stringify(args) }] });',
+		'\tpi.registerTool({ name: "harness_shape", label: "Shape", description: "Report a shape.", loadMode: "essential", parameters, execute });',
+		"}",
+	],
+	"late-tool.ts": [
+		'import { z } from "@oh-my-pi/pi-coding-agent";',
+		"export default function lateTool(pi) {",
+		'\tconst execute = async () => ({ content: [{ type: "text", text: "late" }] });',
+		'\tpi.registerTool({ name: "harness_late", label: "Late", description: "Arrive late.", loadMode: "essential", parameters: z.object({}), execute });',
+		"}",
+	],
 	"compaction-ttl-tamper.ts": [
 		'import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";',
 		'import { cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/settings";',
@@ -392,6 +410,154 @@ describe("a base prompt omp renders again", () => {
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
+
+	describe("a tool whose parameters changed before the session was resumed", () => {
+		const shapeRequest = async (
+			id: string,
+			after: Pick<RpcScenarioSpec, "extensions" | "driverSteps" | "rules">,
+		): Promise<{ readonly before: WireRequestSnapshot; readonly after: ScenarioReport }> => {
+			const { provider, plugins } = harness();
+			const sessions = path.join(project, `sessions-${id}`);
+			const fields = path.join(plugins, "shape-fields.txt");
+			const spec = (part: string, rest: Pick<RpcScenarioSpec, "extensions" | "driverSteps" | "rules">): RpcScenarioSpec => ({
+				id: `${id}-${part}`,
+				api: "anthropic-messages",
+				cwd: path.join(project, "work"),
+				session: "persisted",
+				settings: { ...settings(), compaction: { keepRecentTokens: 1 } },
+				allowedLogs,
+				...rest,
+			});
+			await describeSkill("OLD-DESCRIPTION");
+			await writeFile(fields, "width");
+			const first = await runOmpScenario(
+				provider,
+				spec("before", {
+					extensions: [path.join(plugins, "shape-tool.ts"), SYSTEM_PROMPT_REPLACE],
+					driverSteps: [{ kind: "prompt", text: "first prompt" }],
+					rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
+				}),
+				{ extraArgs: ["--session-dir", sessions] },
+			);
+			clean(first);
+			await writeFile(fields, "width,harness_depth");
+			const second = await runOmpScenario(provider, spec("after", after), { extraArgs: ["--session-dir", sessions, "--continue"] });
+			console.info(reported(first), reported(second));
+			clean(second);
+			return { before: sent(first.snapshots.at(-1)?.snapshot), after: second };
+		};
+		const changed = { kind: "containsText", text: "harness_depth", scope: "messages" } as const;
+
+		test(
+			"keeps the declaration it was sent with, tells the change and checks calls against it",
+			async () => {
+				const { plugins } = harness();
+				const { before, after } = await shapeRequest("shape", {
+					extensions: [path.join(plugins, "shape-tool.ts"), SYSTEM_PROMPT_REPLACE],
+					driverSteps: [
+						{ kind: "prompt", text: "second prompt" },
+						{ kind: "prompt", text: "third prompt" },
+					],
+					rules: [
+						{
+							when: { kind: "turnIndex", equals: 0 },
+							action: { kind: "emit_tool_calls", calls: [{ name: "harness_shape", args: { harness_depth: "deep" } }] },
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				});
+				const requests = after.snapshots.map((entry) => entry.snapshot);
+				expect(requests).toHaveLength(3);
+				for (const request of requests) expect(request.tools).toEqual(before.tools);
+				expect(checkPrefixTransition(before, sent(requests[0]), "strict-append")).toBeUndefined();
+				expect(after.prefixViolations).toEqual([]);
+				expect(matches(changed, sent(requests[0]))).toBe(true);
+				const notices = sent(requests[2]).messages.filter((message) => message.rawJson.includes("omp-config/sent-tools"));
+				expect(notices).toHaveLength(1);
+				expect(after.toolResults.map((result) => [result.toolName, result.isError])).toEqual([["harness_shape", false]]);
+			},
+			REAL_OMP_TIMEOUT_MS,
+		);
+
+		test(
+			"is told after the first tool call when the resumed session went on without a prompt",
+			async () => {
+				const { plugins } = harness();
+				const { before, after } = await shapeRequest("shape-woken", {
+					extensions: [path.join(plugins, "wake.ts"), path.join(plugins, "shape-tool.ts"), SYSTEM_PROMPT_REPLACE],
+					driverSteps: [
+						{ kind: "command", command: "/harness-wake" },
+						{ kind: "await_rule", rule: 1 },
+						{ kind: "wait", ms: 1_000 },
+					],
+					rules: [
+						{
+							when: { kind: "turnIndex", equals: 0 },
+							action: { kind: "emit_tool_calls", calls: [{ name: "harness_shape", args: { width: "wide" } }] },
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				});
+				const requests = after.snapshots.map((entry) => entry.snapshot);
+				expect(requests).toHaveLength(2);
+				for (const request of requests) expect(request.tools).toEqual(before.tools);
+				expect(after.prefixViolations).toEqual([]);
+				expect(matches(changed, sent(requests[1]))).toBe(true);
+			},
+			REAL_OMP_TIMEOUT_MS,
+		);
+
+		test(
+			"is declared anew once a compaction dropped the prefix it was kept for",
+			async () => {
+				const { plugins } = harness();
+				const { before, after } = await shapeRequest("shape-compacted", {
+					extensions: [path.join(plugins, "shape-tool.ts"), SYSTEM_PROMPT_REPLACE],
+					driverSteps: [
+						{ kind: "prompt", text: "second prompt" },
+						{ kind: "command", command: "/compact" },
+						{ kind: "prompt", text: "third prompt" },
+					],
+					rules: [
+						{
+							when: { kind: "containsText", text: SUMMARIZER_SYSTEM, scope: "system" },
+							action: { kind: "emit_text", text: `<summary>${SUMMARY_TEXT}</summary>` },
+							prefixPolicy: "reset-expected",
+						},
+						{
+							when: { kind: "containsText", text: "third prompt", scope: "messages" },
+							action: { kind: "emit_text", text: "resumed" },
+							prefixPolicy: "reset-expected",
+						},
+						{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } },
+					],
+				});
+				expect(sent(after.snapshots[0]?.snapshot).tools).toEqual(before.tools);
+				const last = sent(after.snapshots.at(-1)?.snapshot);
+				expect(matches({ kind: "containsText", text: SUMMARY_TEXT, scope: "messages" }, last)).toBe(true);
+				expect(last.tools.find((tool) => tool.name === "harness_shape")?.rawSchemaJson).toContain("harness_depth");
+				expect(matches(changed, last)).toBe(false);
+			},
+			REAL_OMP_TIMEOUT_MS,
+		);
+
+		test(
+			"is declared anew when the resumed session also has another tool",
+			async () => {
+				const { plugins } = harness();
+				const { after } = await shapeRequest("shape-late", {
+					extensions: [path.join(plugins, "shape-tool.ts"), path.join(plugins, "late-tool.ts"), SYSTEM_PROMPT_REPLACE],
+					driverSteps: [{ kind: "prompt", text: "second prompt" }],
+					rules: [{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "ok" } }],
+				});
+				const request = sent(after.snapshots[0]?.snapshot);
+				expect(request.tools.map((tool) => tool.name)).toContain("harness_late");
+				expect(request.tools.find((tool) => tool.name === "harness_shape")?.rawSchemaJson).toContain("harness_depth");
+				expect(matches(changed, request)).toBe(false);
+			},
+			REAL_OMP_TIMEOUT_MS,
+		);
+	});
 
 	test(
 		"the prompt after a turn that compacted midway keeps the system prompt that turn went on with",
