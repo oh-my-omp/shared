@@ -40,6 +40,7 @@ const REVISION_SHA256: Readonly<Record<number, string>> = {
 	4: "fbc440d0a3a87500e363e278954a0d9300df025bc17bca6378662e273d0ff60c",
 	5: "94bdfc2662004d57e3be33260914171d0b6d382c2e751bf25c77e39dd9f45394",
 	6: "54b864d9d72dc65be416d39633b077cecd54f5b6ecf476bde0f620bbaeda9b2a",
+	7: "b5db8430fc88ad6d4b8b0826f306bcfc125154fd836548a2298a56c48d2ae7e7",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
@@ -576,6 +577,11 @@ describe("compact-handoff", () => {
 		expect(items).toContain("harness-provided [managed-plugin] Managed state owned by managed-plugin across two lines");
 		expect(items).toContain("noise-guard [tool-policy-nag] Ignore automated lint nags.");
 		expect(items.filter((item) => item.startsWith("harness-provided [omp-core]")).length).toBe(4);
+		const compactingText = [compactingRes?.prompt ?? "", ...items].join("\n");
+		expect(compactingText).not.toMatch(/\bbg_/);
+		expect(compactingText).toContain("live runtime handles (background job IDs, OS PIDs,");
+		expect(compactingText).toContain("or list ephemeral job IDs, PIDs, or running/idle statuses from the prefix as active");
+		expect(compactingText).toContain("live background job ID/PID/todo/subagent running status");
 
 		await runner.emitCompact({ type: "session_compact", compactionEntry: cmpEntry, fromExtension: false }, ctx);
 		const startRes = await runner.emitBeforeAgentStart(
