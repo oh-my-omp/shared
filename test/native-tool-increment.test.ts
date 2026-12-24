@@ -35,7 +35,7 @@ async function liveSession(): Promise<LiveSession> {
 		isToolActive: (name: string) => tools.has(name),
 		getToolByName: (name: string) => tools.get(name),
 		register: (loadOrder: number, definition: object) => {
-			const tool: Tool = Object(definition);
+			const tool: Tool = Object.create(definition);
 			if (loadOrder < (registrants.get(tool.name) ?? 0)) return;
 			registrants.set(tool.name, loadOrder);
 			tools.set(tool.name, wrapToolWithMetaNotice(tool));
