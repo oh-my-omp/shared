@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { $ } from "bun";
 import { extractToolManifest, reconcileManifestWithWire, type ToolManifest } from "../lib/harness/manifest.ts";
 import { runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
 import { checkPrefixTransition } from "../lib/harness/prefix-oracle.ts";
@@ -8,6 +9,7 @@ import { type HarnessProvider, startHarnessProvider } from "../lib/harness/provi
 import { type DriverStep, matches, type RpcScenarioSpec, type ScenarioRule } from "../lib/harness/scenario.ts";
 import { createTriggerKit, TriggerSchemaError } from "../lib/harness/trigger-gen.ts";
 import type { WireApi, WireRequestSnapshot } from "../lib/harness/wire-schema.ts";
+import { DISCOVERY_DISABLED_PROVIDERS } from "../lib/omp-discovery.ts";
 
 const OMOMP = path.resolve(import.meta.dir, "..", "..");
 const TODO_ENTRY = path.join(OMOMP, "omp-todo-more", "index.ts");
@@ -16,6 +18,7 @@ const SYSTEM_PROMPT_REPLACE = path.join(OMP_CONFIG_AGENT, "extensions-last", "sy
 const REQUEST_HEAD_SOURCE = "omomp.shared/request-head";
 const APPEND_SYSTEM_MODEL = path.join(OMP_CONFIG_AGENT, "extensions", "append-system-model", "index.ts");
 const TOOL_TOPICS = path.join(OMP_CONFIG_AGENT, "extensions", "tool-topics", "index.ts");
+const REPO_RULES = path.join(OMP_CONFIG_AGENT, "extensions", "repo-rules", "index.ts");
 const SUMMARIZER_SYSTEM = "Summarize user";
 const SUMMARY_TEXT = "harness compact summary";
 const REAL_OMP_TIMEOUT_MS = 90_000;
@@ -228,6 +231,56 @@ describe("a plugin's state after a compaction", () => {
 			expect(after.length).toBeGreaterThanOrEqual(2);
 			expect(matches({ kind: "containsText", text: "next prompt", scope: "messages" }, sent(after[0]))).toBe(false);
 			expect(after.map(copies)).toEqual(after.map(() => 1));
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"brings the open todo items and the repository's context files into the first request after a midway compaction",
+		async () => {
+			const cwd = path.join(harness().plugins, "rules-repo");
+			await mkdir(cwd, { recursive: true });
+			await writeFile(path.join(cwd, "AGENTS.md"), "HARNESS-AGENTS-GUIDE\n");
+			await $`git init -q && git add AGENTS.md && git -c user.name=harness -c user.email=harness@example.com commit -q -m init`.cwd(cwd);
+			const kit = createTriggerKit(harness().manifest);
+			const scenario = spec(
+				"todo-rules-midway",
+				{ thresholdTokens: 60_000 },
+				{
+					driverSteps: [{ kind: "prompt", text: "long turn" }],
+					rules: [
+						compaction,
+						{
+							when: { kind: "turnIndex", equals: 0 },
+							action: kit.tool("todo", {
+								goal: { title: "Ship harness", summary: "fast e2e", acceptance: "all green" },
+								add: [
+									{ phase: "Setup", title: "Closed step", detail: "CLOSED-STEP-DETAIL", minutes: 5 },
+									{ phase: "Build", title: "Open step", detail: "OPEN-STEP-DETAIL", minutes: 5 },
+								],
+								done_id: "t1",
+							}),
+						},
+						{ when: { kind: "turnIndex", equals: 1 }, action: big("a", 30_000) },
+						{ when: { kind: "turnIndex", equals: 2 }, action: big("b", 60_000) },
+						{ when: { kind: "fallback" }, prefixPolicy: "reset-expected", action: { kind: "emit_text", text: "ok" } },
+					],
+				},
+			);
+			const report = await runOmpScenario(harness().provider, {
+				...scenario,
+				settings: { ...scenario.settings, disabledProviders: [...DISCOVERY_DISABLED_PROVIDERS, "agents-md", "claude-md"] },
+				cwd,
+				extensions: [REPO_RULES, TODO_ENTRY],
+			});
+			console.info(reported(report));
+			clean(report);
+			const first = sent(report.snapshots.map((entry) => entry.snapshot).find(compacted));
+			const has = (text: string): boolean => matches({ kind: "containsText", text, scope: "messages" }, first);
+			expect(has("Todo snapshot restored")).toBe(true);
+			expect(has("OPEN-STEP-DETAIL")).toBe(true);
+			expect(has("CLOSED-STEP-DETAIL")).toBe(false);
+			expect(has("HARNESS-AGENTS-GUIDE")).toBe(true);
 		},
 		REAL_OMP_TIMEOUT_MS,
 	);
