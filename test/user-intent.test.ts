@@ -483,6 +483,43 @@ describe("shared clean-context reconciler loop, tools, and lifecycle", () => {
 		expect(handoffs[0]).not.toContain("Kept tail turn");
 		expect(hasUserIntentDelta(sm2.getBranch(), { minTurns: 2 })).toBe(true);
 		expect(preCut).toBeTruthy();
+
+		const subCompacting = await harness.emit("session.compacting", { sessionId: "sub-s", messages: [] }, subCtx(sm2));
+		const subRes = subCompacting.find((item) => item !== undefined) as { context?: string[] } | undefined;
+		expect(subRes?.context?.some((line) => line.includes(USER_INTENT_SOURCE))).toBe(false);
+		expect(getSharedCompactCoordinator().dueHandoffs(subCtx(sm2))).toEqual([]);
+
+		const smBranch = SessionManager.inMemory(workDir);
+		const rootTurn = smBranch.appendMessage(userMsg("Shared root turn"));
+		const branchA = smBranch.appendMessage(userMsg("Abandoned branch A turn"));
+		smBranch.appendCustomEntry(USER_INTENT_ENTRY, {
+			version: 1,
+			coveredThroughEntryId: branchA,
+			groups: [
+				{
+					id: "ga",
+					topic: "BranchA",
+					status: "active",
+					summary: "Abandoned A goal",
+					anchors: [{ entryId: branchA, quote: "Abandoned branch A turn" }],
+				},
+			],
+			rulings: [],
+			openQuestions: [],
+		});
+		smBranch.appendCompaction("branch A compact", undefined, branchA, 1000);
+		smBranch.branch(rootTurn);
+		const branchB = smBranch.appendMessage(userMsg("Active branch B pre-cut"));
+		const keptB = smBranch.appendMessage(userMsg("Active branch B kept"));
+		smBranch.appendCompaction("branch B compact", undefined, keptB, 2000);
+		const branchBHandoffs = getSharedCompactCoordinator().dueHandoffs(mainCtx(smBranch));
+		expect(branchBHandoffs.length).toBe(1);
+		expect(branchBHandoffs[0]).toContain("Shared root turn");
+		expect(branchBHandoffs[0]).toContain("Active branch B pre-cut");
+		expect(branchBHandoffs[0]).not.toContain("Abandoned A goal");
+		expect(branchBHandoffs[0]).not.toContain("Abandoned branch A turn");
+		expect(branchBHandoffs[0]).not.toContain("Active branch B kept");
+		expect(branchB).toBeTruthy();
 	});
 
 	test("getSharedUserIntentCoordinator adopts revisioned singleton across copies", () => {

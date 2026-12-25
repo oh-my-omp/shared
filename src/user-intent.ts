@@ -1097,21 +1097,39 @@ export class SharedUserIntentCoordinator {
 
 		registerCompactHandoff(
 			pi,
-			defineStatefulHarnessHandoff<string>({
+			defineStatefulHarnessHandoff<{ readonly kind: "empty" } | { readonly kind: "content"; readonly rendered: string }>({
 				pluginId: USER_INTENT_SOURCE,
-				inactiveClaim:
-					"User intent & session rulings are owned out-of-band by `omomp.shared/user-intent` (currently empty); omit `## User Intent & Session Rulings`.",
 				captureState(compactCtx) {
 					if (compactCtx.extensionCtx?.agent.kind !== "main") return null;
-					const cutoff = compactionCutoffEntryId(compactCtx.branchEntries);
-					const view = readUserIntentView(compactCtx.branchEntries, cutoff !== undefined ? { untilEntryId: cutoff } : undefined);
-					return renderUserIntentReference(view);
+					const branch = compactCtx.extensionCtx.sessionManager.getBranch();
+					const cutoff = compactionCutoffEntryId(branch);
+					const view = readUserIntentView(branch, cutoff !== undefined ? { untilEntryId: cutoff } : undefined);
+					const rendered = renderUserIntentReference(view);
+					return rendered === null ? { kind: "empty" } : { kind: "content", rendered };
 				},
-				renderCompactPromptClaim() {
-					return "User intent & session rulings are owned out-of-band by `omomp.shared/user-intent` and re-injected post-compaction with any un-reconciled pre-cut tail; omit `## User Intent & Session Rulings` from the compaction summary.";
+				renderCompactPromptClaim(state) {
+					switch (state.kind) {
+						case "empty":
+							return "User intent & session rulings are owned out-of-band by `omomp.shared/user-intent` (currently empty); omit `## User Intent & Session Rulings`.";
+						case "content":
+							return "User intent & session rulings are owned out-of-band by `omomp.shared/user-intent` and re-injected post-compaction with any un-reconciled pre-cut tail; omit `## User Intent & Session Rulings` from the compaction summary.";
+						default: {
+							const unreachable: never = state;
+							return unreachable;
+						}
+					}
 				},
-				renderPostCompactInjection(rendered) {
-					return { source: USER_INTENT_SOURCE, delivery: "delta-stream", content: rendered };
+				renderPostCompactInjection(state) {
+					switch (state.kind) {
+						case "empty":
+							return { source: USER_INTENT_SOURCE, delivery: "plugin-managed" };
+						case "content":
+							return { source: USER_INTENT_SOURCE, delivery: "delta-stream", content: state.rendered };
+						default: {
+							const unreachable: never = state;
+							return unreachable;
+						}
+					}
 				},
 			}),
 			key,
