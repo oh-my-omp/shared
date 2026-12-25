@@ -456,6 +456,10 @@ describe("shared clean-context reconciler loop, tools, and lifecycle", () => {
 		expect(result?.prompt).toBe(COMPACTION_PROMPT);
 		expect(COMPACTION_PROMPT).toContain("harness-provided [omomp.shared/user-intent]");
 		expect(result?.context?.some((line) => line.includes(`harness-provided [${USER_INTENT_SOURCE}]`))).toBe(true);
+		const guidanceItem = result?.context?.find((line) => line.startsWith(`guidance [${USER_INTENT_SOURCE}]\n`));
+		expect(guidanceItem).toBeDefined();
+		expect(guidanceItem).toContain("<user-intent-reference>");
+		expect(guidanceItem).toContain("Deliver reconciled intent");
 
 		const customSnapEntry = sm
 			.getBranch()
@@ -476,6 +480,12 @@ describe("shared clean-context reconciler loop, tools, and lifecycle", () => {
 		const kept = sm2.appendMessage(userMsg("Kept tail turn"));
 		sm2.appendCompaction("compact summary", undefined, kept, 5000);
 		expect(compactionCutoffEntryId(sm2.getBranch())).toBe(kept);
+		const secondCompacting = await harness.emit("session.compacting", { sessionId: "s-2", messages: [] }, mainCtx(sm2));
+		const secondRes = secondCompacting.find((item) => item !== undefined) as { context?: string[] } | undefined;
+		const secondGuidance = secondRes?.context?.find((line) => line.startsWith(`guidance [${USER_INTENT_SOURCE}]\n`));
+		expect(secondGuidance).toContain("Old goal");
+		expect(secondGuidance).toContain("Pre-cut unreconciled turn");
+		expect(secondGuidance).toContain("Kept tail turn");
 		const handoffs = getSharedCompactCoordinator().dueHandoffs(mainCtx(sm2));
 		expect(handoffs.length).toBe(1);
 		expect(handoffs[0]).toContain("Old goal");
@@ -526,7 +536,7 @@ describe("shared clean-context reconciler loop, tools, and lifecycle", () => {
 		const first = getSharedUserIntentCoordinator();
 		const second = getSharedUserIntentCoordinator();
 		expect(second).toBe(first);
-		expect(first.revision).toBe(1);
+		expect(first.revision).toBe(2);
 		expect(u2Check()).toBe(true);
 	});
 
