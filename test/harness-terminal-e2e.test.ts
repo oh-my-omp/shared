@@ -55,14 +55,17 @@ describe("omp-actual-terminal real PTY over omp --mode rpc", () => {
 				rules: [
 					{
 						when: { kind: "turnIndex", equals: 0 },
-						action: kit.tool("bash", { command: "cat", pty: true, title: "harness echo", yield_time_ms: 300 }),
+						action: {
+							kind: "emit_tool_calls",
+							calls: [{ name: "bash", args: { command: "cat", pty: true, title: "harness echo", yield_time_ms: 300 } }],
+						},
 					},
 					{
 						when: { kind: "lastToolResult", tool: "bash" },
-						action: (snapshot) => kit.tool("write_stdin", { job_id: captureJobId(snapshot), chars: `${ECHO_LINE}\r`, yield_time_ms: 300 }),
+						action: (snapshot) => kit.tool("terminal_steps", { job_id: captureJobId(snapshot), steps: `line ${ECHO_LINE}\nidle 300ms` }),
 					},
 					{
-						when: { kind: "lastToolResult", tool: "write_stdin" },
+						when: { kind: "lastToolResult", tool: "terminal_steps" },
 						action: () => ({ kind: "emit_tool_calls", calls: [{ name: "read", args: { path: `term://${jobId}/screen` } }] }),
 					},
 					{ when: { kind: "lastToolResult", tool: "read" }, action: () => kit.tool("kill_session", { job_id: jobId }) },
@@ -78,11 +81,11 @@ describe("omp-actual-terminal real PTY over omp --mode rpc", () => {
 			expect(reconcileManifestWithWire(manifest, report.snapshots[0]?.snapshot.tools ?? [])).toEqual([]);
 			expect(report.toolResults.map((result) => [result.toolName, result.isError])).toEqual([
 				["bash", false],
-				["write_stdin", false],
+				["terminal_steps", false],
 				["read", false],
 				["kill_session", false],
 			]);
-			expect(resultText(report, "write_stdin")).toContain(ECHO_LINE);
+			expect(resultText(report, "terminal_steps")).toContain(ECHO_LINE);
 			expect(resultText(report, "read")).toContain(ECHO_LINE);
 		},
 		REAL_OMP_TIMEOUT_MS,
