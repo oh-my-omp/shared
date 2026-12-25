@@ -43,6 +43,7 @@ const REVISION_SHA256: Readonly<Record<number, string>> = {
 	7: "293c2477bc8bd87c38c338adb3dce62f1a24bcaa31cb78aeb6c32645b8bd66df",
 	8: "c8ccd6e1befc752408d3e96eb9fc0f9b99079d865333d55817934bca4fdd1ae9",
 	9: "fa00c7037f34230091917bd3bb4ed25477c96199efb22db0968c47d67cfc6d6f",
+	10: "8cfb3d4b741cf4e48101e151c8de6a29364cd7a527ec84bd0efefbcd582fe0a2",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
@@ -797,5 +798,47 @@ describe("compact-handoff", () => {
 		expect(directCompactStart.length).toBe(1);
 		const directContent = typeof directCompactStart[0]?.message === "object" ? String(directCompactStart[0].message.content) : "";
 		expect(directContent).toContain("pty=ready-direct");
+	});
+
+	test("renderCompactGuidance emits multiline guidance blocks alongside single-line claims and invalidatePrepared refreshes snapshot without re-pruning fileOps", async () => {
+		const runner = createMockHostRunner();
+		const pi = runner.createPluginApi();
+		let phase = "before-reconcile";
+
+		registerCompactHandoff(
+			pi,
+			defineStatefulHarnessHandoff<{ label: string }>({
+				pluginId: "guided-plugin",
+				captureState: () => ({ label: phase }),
+				renderCompactPromptClaim: (s) => `Guided claim (${s.label})`,
+				renderCompactGuidance: (s) => `<guided-ref>\nline-1: ${s.label}\nline-2: keep active work\n</guided-ref>`,
+				renderPostCompactInjection: (s) => ({
+					source: "guided-plugin/state",
+					delivery: "delta-stream",
+					content: s.label,
+				}),
+			}),
+		);
+
+		const prep = makePreparation(makeFileOps(["src/alpha.ts?q=.x"]));
+		const ctx = makeContext([]);
+		await runner.emitBeforeCompact(
+			{ type: "session_before_compact", preparation: prep, branchEntries: [], signal: new AbortController().signal },
+			ctx,
+		);
+		expect(getSharedCompactCoordinator().getFileOpsPruneCount(ctx.sessionManager)).toBe(1);
+
+		phase = "after-reconcile";
+		getSharedCompactCoordinator().invalidatePrepared(ctx.sessionManager);
+		expect(getSharedCompactCoordinator().getLastPrepared(ctx.sessionManager)).toBeUndefined();
+
+		const compactRes = await runner.emitCompacting({ type: "session.compacting", sessionId: "s-guide", messages: [] }, ctx);
+		expect(getSharedCompactCoordinator().getFileOpsPruneCount(ctx.sessionManager)).toBe(1);
+		expect(getSharedCompactCoordinator().getLastPrepared(ctx.sessionManager)?.fileOpsPruneReport.selectedPaths).toEqual(["src/alpha.ts"]);
+		const items = compactRes?.context ?? [];
+		expect(items).toContain("harness-provided [guided-plugin] Guided claim (after-reconcile)");
+		expect(items).toContain("guidance [guided-plugin]\n<guided-ref>\nline-1: after-reconcile\nline-2: keep active work\n</guided-ref>");
+		expect(COMPACTION_PROMPT).toContain("starts with `guidance`");
+		expect(COMPACTION_PROMPT).toContain("every `guidance` scoping cue");
 	});
 });
