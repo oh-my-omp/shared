@@ -44,6 +44,7 @@ const REVISION_SHA256: Readonly<Record<number, string>> = {
 	8: "c8ccd6e1befc752408d3e96eb9fc0f9b99079d865333d55817934bca4fdd1ae9",
 	9: "fa00c7037f34230091917bd3bb4ed25477c96199efb22db0968c47d67cfc6d6f",
 	10: "8cfb3d4b741cf4e48101e151c8de6a29364cd7a527ec84bd0efefbcd582fe0a2",
+	11: "224b82a1551b7a5d12cbe12eb9005f744896ccf5ff4f0b2403714fe810dd0ceb",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
@@ -496,27 +497,6 @@ describe("compact-handoff", () => {
 	});
 
 	test("one prompt for initial and update windows, one-line context items, both delivery modes, and hook error isolation", async () => {
-		expect(COMPACTION_PROMPT).toContain("## User Intent & Session Rulings");
-		expect(COMPACTION_PROMPT).toContain("## Decisions & Domain Dead Ends");
-		expect(COMPACTION_PROMPT).toContain("## Code Anchors & Verified Invocations");
-		expect(COMPACTION_PROMPT).toContain("## Landed Milestones & Executed Verifications");
-		expect(COMPACTION_PROMPT).not.toContain("## Handoff to Kept Tail");
-		expect(COMPACTION_PROMPT).not.toContain("Active uncommitted worktree/branch state");
-		expect(COMPACTION_PROMPT).not.toContain('"Fix X", "Verify Y"');
-		expect(COMPACTION_PROMPT).not.toContain("imperative second-person");
-		expect(COMPACTION_PROMPT).toContain("When a `<previous-summary>` block appears above, update that summary");
-		expect(COMPACTION_PROMPT).toContain("STRICT GUARDRAIL EXCLUSION");
-		expect(COMPACTION_PROMPT).not.toContain("Additional focus");
-		expect(COMPACTION_PROMPT).not.toMatch(/\d+k[- ]token/);
-		const schemaMatch = COMPACTION_PROMPT.match(/<output-schema>([\s\S]*?)<\/output-schema>/);
-		const headings = (schemaMatch?.[1] ?? "").split("\n").filter((line) => line.startsWith("## "));
-		expect(headings).toEqual([
-			"## User Intent & Session Rulings",
-			"## Decisions & Domain Dead Ends",
-			"## Code Anchors & Verified Invocations",
-			"## Landed Milestones & Executed Verifications",
-		]);
-
 		const runner = createMockHostRunner();
 		const pi = runner.createPluginApi();
 
@@ -586,7 +566,6 @@ describe("compact-handoff", () => {
 		expect(compactingText).not.toMatch(/\bbg_/);
 		expect(compactingText).toContain("live runtime handles (background job IDs, OS PIDs,");
 		expect(compactingText).toContain("or list ephemeral job IDs, PIDs, or running/idle statuses from the prefix as active");
-		expect(compactingText).toContain("live background job ID/PID/todo/subagent running status");
 
 		await runner.emitCompact({ type: "session_compact", compactionEntry: cmpEntry, fromExtension: false }, ctx);
 		const startRes = await runner.emitBeforeAgentStart(
@@ -838,7 +817,5 @@ describe("compact-handoff", () => {
 		const items = compactRes?.context ?? [];
 		expect(items).toContain("harness-provided [guided-plugin] Guided claim (after-reconcile)");
 		expect(items).toContain("guidance [guided-plugin]\n<guided-ref>\nline-1: after-reconcile\nline-2: keep active work\n</guided-ref>");
-		expect(COMPACTION_PROMPT).toContain("starts with `guidance`");
-		expect(COMPACTION_PROMPT).toContain("every `guidance` scoping cue");
 	});
 });
