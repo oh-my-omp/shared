@@ -42,6 +42,7 @@ const REVISION_SHA256: Readonly<Record<number, string>> = {
 	6: "54b864d9d72dc65be416d39633b077cecd54f5b6ecf476bde0f620bbaeda9b2a",
 	7: "293c2477bc8bd87c38c338adb3dce62f1a24bcaa31cb78aeb6c32645b8bd66df",
 	8: "c8ccd6e1befc752408d3e96eb9fc0f9b99079d865333d55817934bca4fdd1ae9",
+	9: "fa00c7037f34230091917bd3bb4ed25477c96199efb22db0968c47d67cfc6d6f",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
