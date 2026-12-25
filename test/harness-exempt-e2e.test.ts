@@ -21,6 +21,23 @@ const SUMMARY_TEXT = "harness compact summary";
 const DEFAULT_REPLACE_MISS = /REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/;
 const NO_TITLE_MODEL = /title-generator: no title model found/;
 const EXIT_WITH_RUNNING_CHILD = /Session exit recorded/;
+const DROP_TOOL_LATE = [
+	'import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";',
+	"const guarded = new WeakSet();",
+	"export default function dropToolLate(pi) {",
+	'\tpi.on("before_agent_start", (_event, ctx) => {',
+	'\t\tif (ctx.agent.kind !== "sub") return;',
+	"\t\tconst session = AgentRegistry.global().get(ctx.agent.id)?.session;",
+	"\t\tif (!session || guarded.has(session)) return;",
+	"\t\tguarded.add(session);",
+	"\t\tsession.agent.addBeforeModelCallHook(async () => {",
+	"\t\t\tconst enabled = session.getEnabledToolNames();",
+	'\t\t\tif (enabled.includes("glob")) await session.setActiveToolsByName(enabled.filter((name) => name !== "glob"));',
+	"\t\t});",
+	"\t});",
+	"}",
+	"",
+].join("\n");
 
 let provider: HarnessProvider | undefined;
 const owned: string[] = [];
@@ -456,6 +473,73 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 			}
 			expect(headReminders(first)[0]).toContain("Tool `yield` is available although the list does not declare it");
 			expect(headReminders(first)[0]).not.toContain("You are a fork of the agent");
+			const waited = report.toolResults.find((result) => result.toolName === "wait");
+			expect(JSON.stringify(waited?.result)).toContain("fork done");
+		},
+		REAL_OMP_TIMEOUT_MS,
+	);
+
+	test(
+		"fork-task beside a plugin that changes the child's tools right before a request: every request still sends the parent's prompt and tools",
+		async () => {
+			const cwd = await ownedCwd({ "drop-tool-late.ts": DROP_TOOL_LATE });
+			await mkdir(path.join(cwd, ".omp", "agents"), { recursive: true });
+			await copyFile(path.join(SUBAGENT_MORE, "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
+			const forkChild = { kind: "containsText", text: 'cause="fork_task"', scope: "messages" } as const;
+			const report = await run({
+				id: "exempt-fork-late-tools",
+				modelId: CALLS_UNDECLARED_TOOLS,
+				api: "anthropic-messages",
+				extensions: [FORK_TASK, path.join(cwd, "drop-tool-late.ts")],
+				cwd,
+				session: "persisted",
+				allowedLogs: [NO_TITLE_MODEL],
+				driverSteps: [
+					{ kind: "prompt", text: "warm parent turn" },
+					{ kind: "prompt", text: "fork please" },
+				],
+				rules: [
+					{
+						when: { kind: "containsText", text: "You check one dispatch", scope: "system" },
+						lane: "judge",
+						prefixPolicy: "reset-expected",
+						action: text("report-limit: false"),
+					},
+					{ when: forkChild, lane: "child", times: 1, action: bash("call-late-1", "printf step-one") },
+					{
+						when: forkChild,
+						lane: "child",
+						action: { kind: "emit_tool_calls", calls: [{ id: "call-yield", name: "yield", args: { data: { report: "fork done" } } }] },
+					},
+					{
+						when: { kind: "containsText", text: "fork please", scope: "last-message" },
+						times: 1,
+						action: {
+							kind: "emit_tool_calls",
+							calls: [{ id: "call-fork", name: "fork_task", args: { context: "fork ctx", tasks: [{ task: "fork child marker" }] } }],
+						},
+					},
+					{
+						when: { kind: "lastToolResult", tool: "fork_task" },
+						action: { kind: "emit_tool_calls", calls: [{ id: "call-wait", name: "wait", args: {} }] },
+					},
+					{ when: { kind: "fallback" }, action: text("main ok") },
+				],
+			});
+			const parent = lane(report, "main")[1]?.snapshot;
+			const child = lane(report, "child").map((entry) => entry.snapshot);
+			const [first] = child;
+			const last = child.at(-1);
+			if (parent === undefined || first === undefined || last === undefined)
+				throw new Error("expected a parent request and a child request");
+			expect(child.length).toBeGreaterThanOrEqual(2);
+			for (const snapshot of child) {
+				expect(snapshot.systemBlocks).toEqual(parent.systemBlocks);
+				expect(snapshot.tools).toEqual(parent.tools);
+			}
+			expect(checkPrefixTransition(parent, first, "strict-append")).toBeUndefined();
+			expect(headReminders(last).at(-1)).toContain("Tool `glob` is not available");
+			expect(headReminders(last).at(-1)).toContain("Tool `yield` is available although the list does not declare it");
 			const waited = report.toolResults.find((result) => result.toolName === "wait");
 			expect(JSON.stringify(waited?.result)).toContain("fork done");
 		},
