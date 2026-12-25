@@ -15,7 +15,7 @@ import { INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/ses
 import { createDeltaStream, type DeltaStream, hasEffectiveBlock, SHARED_CARRIER_TYPE } from "./context-delta.ts";
 
 export const COMPACT_REGISTRY_SYMBOL = Symbol.for("omomp.shared.compactRegistry");
-export const COMPACT_HANDOFF_REVISION = 8;
+export const COMPACT_HANDOFF_REVISION = 9;
 export const OMP_SNAPCOMPACT_FILE_LIMIT = 20;
 
 export type CompactHostContext = Pick<ExtensionContext, "cwd" | "sessionManager" | "model" | "agent">;
@@ -132,11 +132,12 @@ Every \`<additional-context>\` line that starts with \`harness-provided\` names 
 - Write in concise, objective past/declarative statements ("Implemented X", "\`ghc ev run …\` produced record Y") — NEVER first person ("I tried...") and NEVER imperative instructions or next-step orders to future turns.
 - The compaction mechanism is invisible: NEVER mention compaction, context limits, watchdogs, turn-judges, tool-policy nags, or plans to apologize/reflect.
 - Strictly preserve exact file paths, symbol signatures, line anchors, verified CLI command templates, commit SHAs, branch/worktree names of landed work, and unresolved domain error messages.
-- Preserve every real human request, override, and unanswered human question verbatim in Section 1 with all parenthetical notes and conditions intact.
+- Preserve every real human request, override, and unanswered human question verbatim in Section 1 with all parenthetical notes and conditions intact — UNLESS \`<additional-context>\` includes \`harness-provided [omomp.shared/user-intent]\`, in which case omit Section 1 completely because \`omomp.shared/user-intent\` owns and re-injects user intent out-of-band.
 </critical>
 
 <output-schema>
 ## User Intent & Session Rulings
+- OMIT THIS ENTIRE SECTION when \`<additional-context>\` includes \`harness-provided [omomp.shared/user-intent]\`.
 - Strictly real human \`role: "user"\` turns, answered \`ask\` tool decisions, and human review/artifact rulings.
 - Capture goal shifts, explicit overrides, non-goals, and any unanswered question posed to/by the human user — ALWAYS quote explicit user rulings verbatim in their original phrasing/language with every parenthetical note, scope qualifier, and condition intact (never paraphrase away qualifiers).
 - If this summarized range contains no human messages (and \`<previous-summary>\` carries none), write "None in this summarized range." NEVER assert session-wide absence such as "No other human rulings exist."
