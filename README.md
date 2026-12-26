@@ -42,6 +42,15 @@ The model-visible behaviour:
 - **Owner:** a later call by the same `owner` in the same session replaces the topics of its previous call; other owners' topics stay. Added topics belong to the session: a tool registered through `nativeToolIncrement` keeps serving them when it is copied or registered again. Any other tool that is registered again serves them after the owner's next call.
 - **Result:** `rejectedTopics` names each topic whose name the tool already had, which keeps its existing body; `missingTools` names each tool the session does not have.
 
+## Execution primitives (`model-policy.ts`, `shared-judge.ts`, `shared-llm.ts`, `shared-agent.ts`)
+
+Four composable modules standardize how non-subagent extensions select models and execute JUDGE, LLM, and isolated strategy-agent workloads without duplicating host role resolution or session wiring:
+
+- **`model-policy.ts`:** unified `ModelSlot` resolution (`smol`, `memory`, `advisor`, `session`, `explicit-role`) over omp native `MODEL_ROLES` without silently falling back to `default`. Exposes `resolveModelSlot`, `resolveOnlineRoleModels`, `resolveExplicitRoleChain`, `roleBinding`, `bindingProviders`, `reasoningOptionsFor`, `parseThinkingChoice`, `findLiveSession`, and `modelLabel`.
+- **`shared-judge.ts`:** Layer 1 closed-form judgment entry (`openSharedJudge`) for binary/enum/scored questions. Resolution order: explicit `overrideRole` (if bound by user) → host `resolveJudge(deps)` (preserving native judge semantics and never falling back to chat LLM after a native judge failure) → `@smol` fallback via `TextJudge` only when the host judge role resolves no candidate (`fallbackToSmol !== false`) → optional `session.model` fallback (`includeSessionFallback: true`) → `{ kind: "inactive" }`.
+- **`shared-llm.ts`:** Layer 2 stateless LLM completion and streaming (`runSharedCompletion`, `streamSharedCompletion`) over `ModelSlot` candidates without spawning an `AgentSession`, with structured `parse` retry, timeout/abort handling, and typed discriminated outcomes.
+- **`shared-agent.ts`:** Layer 3 isolated strategy/tool-loop agent (`openIsolatedAgent`, `runIsolatedAgent`) for reviewers, advisors, and rule agents that need multi-step tool execution inside an in-memory `AgentSession` (`taskDepth: 1`, `disableExtensionDiscovery: true`, `restrictToolNames: true`, optional `isolatedRegistry` / `noContextFiles`, custom tools via `customTools: [omompTool(...)]`, and inline `hooks` / `preparedExtensions`).
+
 ## Host test helpers
 
 Four files for a consumer's tests, copied like any other shared file:
