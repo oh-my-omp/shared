@@ -41,6 +41,13 @@ describe("stubExtensionApi", () => {
 		expect(error instanceof UnstubbedHostMember ? [error.owner, error.member] : []).toEqual(["ExtensionAPI", "typebox"]);
 	});
 
+	test("reads the final tool call support it was given and undefined when it was not", () => {
+		expect([stubExtensionApi({ supportsFinalToolCall: true }).supportsFinalToolCall, stubExtensionApi({}).supportsFinalToolCall]).toEqual([
+			true,
+			undefined,
+		]);
+	});
+
 	test("rejects a member whose signature does not match the host's at compile time", () => {
 		const wrong = () => 1;
 		const pi = stubExtensionApi({
@@ -60,6 +67,25 @@ describe("stubExtensionContext", () => {
 			undefined,
 			undefined,
 			undefined,
+			undefined,
+			undefined,
+		]);
+	});
+
+	test("answers the approval mode it was given and throws when it was not", () => {
+		expect(stubExtensionContext({ getApprovalMode: () => "write" }).getApprovalMode()).toBe("write");
+		const error = thrown(() => stubExtensionContext({ cwd: "/work" }).getApprovalMode);
+		expect(error instanceof UnstubbedHostMember ? [error.owner, error.member] : []).toEqual(["ExtensionContext", "getApprovalMode"]);
+	});
+
+	test("hands back the job and agent starters it was given and undefined when they were not", () => {
+		const startAsyncJob = () => "job";
+		const startAgent = () => Promise.reject(new Error("not started"));
+		const given = stubExtensionContext({ startAsyncJob, startAgent });
+		const absent = stubExtensionContext({ cwd: "/work" });
+		expect([given.startAsyncJob, given.startAgent, absent.startAsyncJob, absent.startAgent]).toEqual([
+			startAsyncJob,
+			startAgent,
 			undefined,
 			undefined,
 		]);
