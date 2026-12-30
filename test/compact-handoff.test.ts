@@ -45,6 +45,7 @@ const REVISION_SHA256: Readonly<Record<number, string>> = {
 	9: "fa00c7037f34230091917bd3bb4ed25477c96199efb22db0968c47d67cfc6d6f",
 	10: "8cfb3d4b741cf4e48101e151c8de6a29364cd7a527ec84bd0efefbcd582fe0a2",
 	11: "224b82a1551b7a5d12cbe12eb9005f744896ccf5ff4f0b2403714fe810dd0ceb",
+	12: "21b55ecf780e9ef61643f6d95c8fd8716f1dd13d6a1d5e7bdc7d00a7db384412",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
@@ -55,7 +56,7 @@ void _assertRealExtensionApiAssignable;
 
 function createMockHostRunner() {
 	const handlers = new Map<string, AnyHandler[]>();
-	const sharedEvents = {};
+	const emit = () => {};
 	const warnings: string[] = [];
 
 	const add = (name: string, fn: AnyHandler) => {
@@ -66,7 +67,7 @@ function createMockHostRunner() {
 
 	const createPluginApi = (): CompactExtensionAPI =>
 		({
-			events: sharedEvents,
+			events: { emit },
 			logger: { warn: (msg: string) => warnings.push(msg) },
 			on(event: string, handler: AnyHandler) {
 				add(event, handler);
@@ -78,6 +79,11 @@ function createMockHostRunner() {
 		warnings,
 		count(event: string): number {
 			return handlers.get(event)?.length ?? 0;
+		},
+		async reload(ctx: ExtensionContext) {
+			const previous = [...(handlers.get("session_shutdown") ?? [])];
+			for (const h of previous) await h({ type: "session_shutdown", reason: "reload" }, ctx);
+			handlers.clear();
 		},
 		async emitAutoStart(event: AutoCompactionStartEvent, ctx: ExtensionContext) {
 			for (const h of handlers.get("auto_compaction_start") ?? []) await h(event, ctx);
@@ -226,6 +232,25 @@ describe("compact-handoff", () => {
 		const joined = res?.context?.join("\n") ?? "";
 		expect(joined).toContain("[omp-todo-ng] Todo tree (4 open items)");
 		expect(joined).toContain("[omp-actual-terminal] PTY sessions (3 live)");
+	});
+
+	test("extensions bound again by a reload on the same event bus attach their handlers again", async () => {
+		const runner = createMockHostRunner();
+		const bind = () => {
+			for (const pluginId of ["reload-a", "reload-b"]) {
+				registerCompactHandoff(
+					runner.createPluginApi(),
+					defineStatelessNoiseGuard({ pluginId, renderNoiseGuardDirective: () => `Ignore ${pluginId}.` }),
+				);
+			}
+		};
+		bind();
+		const attached = ["session_before_compact", "session.compacting", "before_agent_start", "session_shutdown"].map(runner.count);
+		await runner.reload(makeContext([]));
+		expect(runner.count("session.compacting")).toBe(0);
+		bind();
+		expect(["session_before_compact", "session.compacting", "before_agent_start", "session_shutdown"].map(runner.count)).toEqual(attached);
+		expect(runner.count("session.compacting")).toBe(1);
 	});
 
 	test("Plane 1 barrier suppresses mid-compaction callbacks and drains on session_compact, auto_compaction_end, and AbortSignal", async () => {
