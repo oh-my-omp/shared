@@ -287,7 +287,7 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				".omp/config.yml": [
 					"task:",
 					"  agentCompactionThresholdOverrides:",
-					'    "fork:self": 20000',
+					'    "fork:self": 45000',
 					"  agentCacheRetentionOverrides:",
 					'    "fork:self": short',
 					"",
@@ -304,6 +304,7 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				kind: "emit_tool_calls",
 				calls: [{ id: "call-yield", name: "yield", args: { data: { report: "fork done" } } }],
 			};
+			const bulk = "x".repeat(20_000);
 			let compactSeq = 0;
 			const report = await run({
 				id: "exempt-fork-replica",
@@ -359,13 +360,19 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 						lane: "child",
 						prefixPolicy: "reset-expected",
 						times: 1,
-						action: bash("call-post-compact-1", "printf post-compact-step-1"),
+						action: bash("call-post-compact-1", `printf post-compact-step-1; : ${bulk}`),
 					},
 					{
 						when: forkChild,
 						lane: "child",
 						times: 1,
-						action: bash("call-fork-step-1", `printf fork-step-one; : ${"x".repeat(48000)}`),
+						action: bash("call-fork-step-1", `printf fork-step-one; : ${bulk}`),
+					},
+					{
+						when: forkChild,
+						lane: "child",
+						times: 1,
+						action: bash("call-fork-step-2", `printf fork-step-two; : ${bulk}`),
 					},
 					{ when: forkChild, lane: "child", action: yieldReport },
 					{

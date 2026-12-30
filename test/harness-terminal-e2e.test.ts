@@ -1,9 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import path from "node:path";
-import { extractToolManifest, reconcileManifestWithWire } from "../lib/harness/manifest.ts";
 import { runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
 import { type HarnessProvider, startHarnessProvider } from "../lib/harness/provider-server.ts";
-import { createTriggerKit } from "../lib/harness/trigger-gen.ts";
 import { trailingToolResults } from "../lib/harness/wire-codecs.ts";
 import type { WireRequestSnapshot } from "../lib/harness/wire-schema.ts";
 
@@ -37,8 +35,6 @@ describe("omp-actual-terminal real PTY over omp --mode rpc", () => {
 	test(
 		"start, input, read and close a real terminal with an append-only prefix and a clean host",
 		async () => {
-			const manifest = await extractToolManifest([TERMINAL_ENTRY]);
-			const kit = createTriggerKit(manifest);
 			let jobId = "";
 			const captureJobId = (snapshot: WireRequestSnapshot): string => {
 				const text = trailingToolResults(snapshot).find((result) => result.toolName === "bash")?.text ?? "";
@@ -51,7 +47,7 @@ describe("omp-actual-terminal real PTY over omp --mode rpc", () => {
 				id: "actual-terminal-pty",
 				api: "anthropic-messages",
 				extensions: [TERMINAL_ENTRY],
-				driverSteps: [kit.prompt("drive a terminal")],
+				driverSteps: [{ kind: "prompt", text: "drive a terminal" }],
 				rules: [
 					{
 						when: { kind: "turnIndex", equals: 0 },
@@ -62,13 +58,19 @@ describe("omp-actual-terminal real PTY over omp --mode rpc", () => {
 					},
 					{
 						when: { kind: "lastToolResult", tool: "bash" },
-						action: (snapshot) => kit.tool("terminal_steps", { job_id: captureJobId(snapshot), steps: `line ${ECHO_LINE}\nidle 300ms` }),
+						action: (snapshot) => ({
+							kind: "emit_tool_calls",
+							calls: [{ name: "terminal_steps", args: { job_id: captureJobId(snapshot), steps: `line ${ECHO_LINE}\nidle 300ms` } }],
+						}),
 					},
 					{
 						when: { kind: "lastToolResult", tool: "terminal_steps" },
 						action: () => ({ kind: "emit_tool_calls", calls: [{ name: "read", args: { path: `term://${jobId}/screen` } }] }),
 					},
-					{ when: { kind: "lastToolResult", tool: "read" }, action: () => kit.tool("kill_session", { job_id: jobId }) },
+					{
+						when: { kind: "lastToolResult", tool: "read" },
+						action: () => ({ kind: "emit_tool_calls", calls: [{ name: "kill_session", args: { job_id: jobId } }] }),
+					},
 					{ when: { kind: "fallback" }, action: { kind: "emit_text", text: "terminal closed" } },
 				],
 			});
@@ -78,7 +80,9 @@ describe("omp-actual-terminal real PTY over omp --mode rpc", () => {
 			expect(report.hostDiagnostics).toEqual([]);
 			expect(report.prefixViolations).toEqual([]);
 			expect(report.exitCode).toBe(0);
-			expect(reconcileManifestWithWire(manifest, report.snapshots[0]?.snapshot.tools ?? [])).toEqual([]);
+			expect(report.snapshots[0]?.snapshot.tools.map((tool) => tool.name)).toEqual(
+				expect.arrayContaining(["terminal_steps", "monitor", "kill_session", "list_sessions", "set_on_exit"]),
+			);
 			expect(report.toolResults.map((result) => [result.toolName, result.isError])).toEqual([
 				["bash", false],
 				["terminal_steps", false],

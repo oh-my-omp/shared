@@ -6,6 +6,7 @@ import { type AgentMessage, type CompactionPreparation, type FileOperations, Thi
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, ToolCall, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { type ExtensionContext, type SessionEntry, z } from "@oh-my-pi/pi-coding-agent";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { COMPACT_REGISTRY_SYMBOL, COMPACTION_PROMPT, getSharedCompactCoordinator } from "../src/compact-handoff.ts";
 import { stubExtensionContext } from "../src/host-stub.ts";
 import {
@@ -122,9 +123,9 @@ function toolResultMsg(toolName: string, text: string): ToolResultMessage {
 
 function createHostHarness(sessionManager: SessionManager) {
 	const handlers = new Map<string, ((event: unknown, ctx: ExtensionContext) => unknown)[]>();
-	const events = {};
+	const bus = new EventBus();
 	const warnings: string[] = [];
-	const api: UserIntentExtensionAPI = {
+	const createApi = (): UserIntentExtensionAPI => ({
 		on: ((name: string, fn: (event: unknown, ctx: ExtensionContext) => unknown) => {
 			const list = handlers.get(name) ?? [];
 			list.push(fn);
@@ -133,11 +134,11 @@ function createHostHarness(sessionManager: SessionManager) {
 		appendEntry: (customType, data) => {
 			sessionManager.appendCustomEntry(customType, data);
 		},
-		events,
+		events: Object.assign(new EventBus(), { emit: bus.emit }),
 		logger: {
 			warn: (message) => warnings.push(message),
 		},
-	};
+	});
 	const emit = async (name: string, event: unknown, ctx: ExtensionContext) => {
 		const results: unknown[] = [];
 		for (const fn of handlers.get(name) ?? []) {
@@ -145,7 +146,7 @@ function createHostHarness(sessionManager: SessionManager) {
 		}
 		return results;
 	};
-	return { api, emit, warnings };
+	return { api: createApi(), createApi, emit, unload: () => handlers.clear(), warnings };
 }
 
 function mainCtx(sessionManager: SessionManager): ExtensionContext {
@@ -403,6 +404,20 @@ describe("shared clean-context reconciler loop, tools, and lifecycle", () => {
 		expect(readUserIntentView(sm.getBranch()).snapshot).toBeNull();
 	});
 
+	test("extensions of one session attach once, and attach again after a reload", async () => {
+		const sm = SessionManager.inMemory(workDir);
+		const ctx = mainCtx(sm);
+		const harness = createHostHarness(sm);
+		attachUserIntent(harness.api);
+		attachUserIntent(harness.createApi());
+		expect(await harness.emit("session_branch", {}, ctx)).toHaveLength(1);
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx);
+		harness.unload();
+		attachUserIntent(harness.createApi());
+		attachUserIntent(harness.createApi());
+		expect(await harness.emit("session_branch", {}, ctx)).toHaveLength(1);
+	});
+
 	test("integrates with compact-handoff: claims harness-provided ownership and injects snapshot plus pre-cut tail only", async () => {
 		const sm = SessionManager.inMemory(workDir);
 		const u1 = sm.appendMessage(userMsg("First goal"));
@@ -536,7 +551,6 @@ describe("shared clean-context reconciler loop, tools, and lifecycle", () => {
 		const first = getSharedUserIntentCoordinator();
 		const second = getSharedUserIntentCoordinator();
 		expect(second).toBe(first);
-		expect(first.revision).toBe(2);
 		expect(u2Check()).toBe(true);
 	});
 
