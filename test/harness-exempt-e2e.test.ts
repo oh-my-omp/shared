@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
+import { HARNESS_PROVIDER, runOmpScenario, type ScenarioReport } from "../lib/harness/omp-runner.ts";
 import { checkPrefixTransition, type PolicedSnapshot } from "../lib/harness/prefix-oracle.ts";
-import { type HarnessProvider, startHarnessProvider } from "../lib/harness/provider-server.ts";
+import { HARNESS_MODEL_ID, type HarnessProvider, startHarnessProvider } from "../lib/harness/provider-server.ts";
 import { matches, type Predicate, type RpcScenarioSpec, type ScenarioRule } from "../lib/harness/scenario.ts";
 
 const OMOMP = path.resolve(import.meta.dir, "..", "..");
@@ -13,12 +13,14 @@ const SYSTEM_PROMPT_REPLACE = path.join(OMP_CONFIG, "extensions-last", "system-p
 const TOOL_TOPICS = path.join(OMP_CONFIG, "extensions", "tool-topics", "index.ts");
 const ASK_MORE = path.join(OMOMP, "omp-ask-more", "index.ts");
 const TODO_MORE = path.join(OMOMP, "omp-todo-more", "index.ts");
-const FORK_TASK = path.join(SUBAGENT_MORE, "extensions", "fork-task", "index.ts");
-const USER_PROMPT_INJECT = path.join(SUBAGENT_MORE, "extensions", "user-prompt-inject", "index.ts");
+const UNGATED_PLUGINS = [
+	{ file: "fork-task.ts", module: "fork-task", install: "registerForkTask" },
+	{ file: "user-prompt-inject.ts", module: "user-prompt-inject", install: "installUserPromptInject" },
+] as const;
 const REAL_OMP_TIMEOUT_MS = 90_000;
 const CALLS_UNDECLARED_TOOLS = "claude-opus-5-6";
 const SUMMARY_TEXT = "harness compact summary";
-const DEFAULT_REPLACE_MISS = /REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/;
+const DEFAULT_REPLACE_MISS = /REPLACE-SYSTEM-default\.yml\[\d+\] (?:literal|regex) .* found no target in the system prompt/;
 const NO_TITLE_MODEL = /title-generator: no title model found/;
 const EXIT_WITH_RUNNING_CHILD = /Session exit recorded/;
 const DROP_TOOL_LATE = [
@@ -40,6 +42,8 @@ const DROP_TOOL_LATE = [
 ].join("\n");
 
 let provider: HarnessProvider | undefined;
+let forkTask = "";
+let userPromptInject = "";
 const owned: string[] = [];
 
 function harness(): HarnessProvider {
@@ -56,6 +60,11 @@ async function ownedCwd(files: Readonly<Record<string, string>>): Promise<string
 		await writeFile(target, content);
 	}
 	return cwd;
+}
+
+function subagentModelSettings(modelId: string): Readonly<Record<string, unknown>> {
+	const model = `${HARNESS_PROVIDER}/${modelId}`;
+	return { modelRoles: { default: model }, task: { perCallModel: "on", perCallModelAllow: [model] } };
 }
 
 function bash(id: string, command: string): ScenarioRule["action"] {
@@ -92,8 +101,18 @@ function strictAfterFirst(entries: readonly PolicedSnapshot[]): void {
 	expect(entries.slice(1).map((entry) => entry.policy)).toEqual(entries.slice(1).map(() => "strict-append"));
 }
 
-beforeAll(() => {
+beforeAll(async () => {
 	provider = startHarnessProvider();
+	const dir = await ownedCwd(
+		Object.fromEntries(
+			UNGATED_PLUGINS.map(({ file, module, install }) => {
+				const source = path.join(SUBAGENT_MORE, "extensions", module, "index.ts");
+				return [file, `import { ${install} } from ${JSON.stringify(source)};\nexport default (pi) => ${install}(pi);\n`];
+			}),
+		),
+	);
+	forkTask = path.join(dir, "fork-task.ts");
+	userPromptInject = path.join(dir, "user-prompt-inject.ts");
 });
 
 afterAll(async () => {
@@ -240,7 +259,7 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 			const report = await run({
 				id: "exempt-user-prompt-inject",
 				api: "anthropic-messages",
-				extensions: [USER_PROMPT_INJECT],
+				extensions: [userPromptInject],
 				cwd,
 				allowedLogs: [NO_TITLE_MODEL],
 				driverSteps: [{ kind: "prompt", text: "spawn child please" }],
@@ -294,7 +313,7 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				].join("\n"),
 			});
 			await mkdir(path.join(cwd, ".omp", "agents"), { recursive: true });
-			await copyFile(path.join(SUBAGENT_MORE, "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
+			await copyFile(path.join(SUBAGENT_MORE, "internal", "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
 			const forkChild = { kind: "containsText", text: 'cause="fork_task"', scope: "messages" } as const;
 			const forkCompactSummary1 = "harness fork child compact summary 1";
 			const forkCompactSummary2 = "harness fork child compact summary 2";
@@ -311,10 +330,11 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 				modelId: CALLS_UNDECLARED_TOOLS,
 				api: "anthropic-messages",
 				compaction: "provider-native",
-				extensions: [FORK_TASK, USER_PROMPT_INJECT],
+				extensions: [forkTask, userPromptInject],
 				cwd,
 				session: "persisted",
 				settings: {
+					...subagentModelSettings(CALLS_UNDECLARED_TOOLS),
 					providers: { cacheRetention: "long" },
 					compaction: { enabled: true, asyncEnabled: false, keepRecentTokens: 1, methodOrder: ["remote"] },
 				},
@@ -424,16 +444,16 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 		async () => {
 			const cwd = await ownedCwd({ "REPLACE-SYSTEM-harness.yml": '- regex: "^[^\\\\n]+"\n  replace: "HARNESS-REPLACED-LINE"\n' });
 			await mkdir(path.join(cwd, ".omp", "agents"), { recursive: true });
-			await copyFile(path.join(SUBAGENT_MORE, "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
+			await copyFile(path.join(SUBAGENT_MORE, "internal", "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
 			const forkChild = { kind: "containsText", text: 'cause="fork_task"', scope: "messages" } as const;
 			const report = await run({
 				id: "exempt-fork-beside-rewriters",
 				modelId: CALLS_UNDECLARED_TOOLS,
 				api: "anthropic-messages",
-				extensions: [TOOL_TOPICS, FORK_TASK, SYSTEM_PROMPT_REPLACE],
+				extensions: [TOOL_TOPICS, forkTask, SYSTEM_PROMPT_REPLACE],
 				cwd,
 				session: "persisted",
-				settings: { inlineToolDescriptors: "on" },
+				settings: { ...subagentModelSettings(CALLS_UNDECLARED_TOOLS), inlineToolDescriptors: "on" },
 				allowedLogs: [NO_TITLE_MODEL, DEFAULT_REPLACE_MISS],
 				driverSteps: [
 					{ kind: "prompt", text: "warm parent turn" },
@@ -491,13 +511,14 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 		async () => {
 			const cwd = await ownedCwd({ "drop-tool-late.ts": DROP_TOOL_LATE });
 			await mkdir(path.join(cwd, ".omp", "agents"), { recursive: true });
-			await copyFile(path.join(SUBAGENT_MORE, "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
+			await copyFile(path.join(SUBAGENT_MORE, "internal", "agents", "fork-self.md"), path.join(cwd, ".omp", "agents", "fork-self.md"));
 			const forkChild = { kind: "containsText", text: 'cause="fork_task"', scope: "messages" } as const;
 			const report = await run({
 				id: "exempt-fork-late-tools",
 				modelId: CALLS_UNDECLARED_TOOLS,
 				api: "anthropic-messages",
-				extensions: [FORK_TASK, path.join(cwd, "drop-tool-late.ts")],
+				extensions: [forkTask, path.join(cwd, "drop-tool-late.ts")],
+				settings: subagentModelSettings(CALLS_UNDECLARED_TOOLS),
 				cwd,
 				session: "persisted",
 				allowedLogs: [NO_TITLE_MODEL],
@@ -560,9 +581,10 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 			const report = await run({
 				id: "exempt-fork-refused",
 				api: "anthropic-messages",
-				extensions: [FORK_TASK],
+				extensions: [forkTask],
 				cwd,
 				session: "persisted",
+				settings: subagentModelSettings(HARNESS_MODEL_ID),
 				allowedLogs: [NO_TITLE_MODEL, /fork_task: executing the conversation fork failed/],
 				driverSteps: [{ kind: "prompt", text: "fork please" }],
 				rules: [
@@ -599,9 +621,9 @@ describe("CACHE-PREFIX-EXEMPT fast E2E against real omp --mode rpc", () => {
 			const report = await run({
 				id: "exempt-subagent-progress",
 				api: "anthropic-messages",
-				extensions: [FORK_TASK],
+				extensions: [forkTask],
 				session: "persisted",
-				settings: { compaction: { keepRecentTokens: 1 } },
+				settings: { ...subagentModelSettings(HARNESS_MODEL_ID), compaction: { keepRecentTokens: 1 } },
 				allowedLogs: [NO_TITLE_MODEL, EXIT_WITH_RUNNING_CHILD],
 				driverSteps: [
 					{ kind: "prompt", text: "start background child" },

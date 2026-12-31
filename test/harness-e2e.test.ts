@@ -19,6 +19,7 @@ const REQUEST_HEAD_SOURCE = "omomp.shared/request-head";
 const APPEND_SYSTEM_MODEL = path.join(OMP_CONFIG_AGENT, "extensions", "append-system-model", "index.ts");
 const TOOL_TOPICS = path.join(OMP_CONFIG_AGENT, "extensions", "tool-topics", "index.ts");
 const REPO_RULES = path.join(OMP_CONFIG_AGENT, "extensions", "repo-rules", "index.ts");
+const DEFAULT_REPLACE_MISS = /REPLACE-SYSTEM-default\.yml\[\d+\] (?:literal|regex) .* found no target in the system prompt/;
 const SUMMARIZER_SYSTEM = "Summarize user";
 const SUMMARY_TEXT = "harness compact summary";
 const REAL_OMP_TIMEOUT_MS = 90_000;
@@ -395,13 +396,17 @@ describe("fast E2E against real omp --mode rpc", () => {
 	test(
 		"omp-config system-prompt-replace + append-system-model: two turns, /compact as a declared reset, two strict turns",
 		async () => {
-			const { provider } = harness();
+			const { provider, plugins } = harness();
+			const cwd = path.join(plugins, "append-fragment");
+			await mkdir(cwd, { recursive: true });
+			await writeFile(path.join(cwd, "APPEND-SYSTEM-harness.md"), "---\nenabled: true\n---\nharness appended fragment\n");
 			const report = await runOmpScenario(provider, {
 				id: "omp-config-compact",
+				cwd,
 				api: "anthropic-messages",
 				extensions: [SYSTEM_PROMPT_REPLACE, APPEND_SYSTEM_MODEL],
 				settings: { compaction: { keepRecentTokens: 1 } },
-				allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+				allowedLogs: [DEFAULT_REPLACE_MISS],
 				driverSteps: [
 					{ kind: "prompt", text: "turn one" },
 					{ kind: "prompt", text: "turn two" },
@@ -455,7 +460,7 @@ describe("fast E2E against real omp --mode rpc", () => {
 						providers: { cacheRetention: "long" },
 						compaction: { keepRecentTokens: 1, methodOrder: ["remote"] },
 					},
-					allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+					allowedLogs: [DEFAULT_REPLACE_MISS],
 					driverSteps: [
 						{ kind: "prompt", text: "native turn one" },
 						{ kind: "prompt", text: "native turn two" },
@@ -502,7 +507,7 @@ describe("a base prompt that changes between prompts", () => {
 				id: "omp-config-base-change",
 				api: "anthropic-messages",
 				extensions: [path.join(plugins, "system-tamper.ts"), SYSTEM_PROMPT_REPLACE],
-				allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+				allowedLogs: [DEFAULT_REPLACE_MISS],
 				driverSteps: [
 					{ kind: "prompt", text: "first prompt" },
 					{ kind: "prompt", text: "second prompt" },
@@ -535,7 +540,7 @@ describe("a system prompt an extension loaded later rewrites", () => {
 				id: "later-rewrite",
 				api: "anthropic-messages",
 				extensions: [SYSTEM_PROMPT_REPLACE, path.join(plugins, "system-tamper.ts")],
-				allowedLogs: [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/],
+				allowedLogs: [DEFAULT_REPLACE_MISS],
 				driverSteps: [
 					{ kind: "prompt", text: "first prompt" },
 					{ kind: "prompt", text: "second prompt" },
@@ -561,7 +566,7 @@ describe("a system prompt an extension loaded later rewrites", () => {
 describe("a base prompt omp renders again", () => {
 	const REPLACED = "HARNESS-REPLACED-LINE";
 	const RULE_FILE = `- regex: "^[^\\\\n]+"\n  replace: "${REPLACED}"\n`;
-	const allowedLogs = [/REPLACE-SYSTEM-default\.yml\[\d+\] literal .* found no target in the system prompt/];
+	const allowedLogs = [DEFAULT_REPLACE_MISS];
 	let project = "";
 
 	async function describeSkill(description: string): Promise<void> {
