@@ -3,7 +3,8 @@ import { z } from "@oh-my-pi/omptype/zod";
 
 const API = "https://api.github.com";
 
-export const AUTOFIX_LABEL = "omomp:autofix";
+export const CHECK_ISSUE_LABEL = "omomp:check-issue";
+export const SYNC_PR_LABEL = "omomp:sync-pr";
 
 export class GitHubError extends Error {
 	constructor(
