@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { addChangedItem } from "./lib/changelog.ts";
 import { compareCopies, copyPlans, DECLARATION_FILE, type Declaration, readDeclaration } from "./lib/consumer.ts";
-import { GitHub, GitHubError, type Repository } from "./lib/github.ts";
+import { GitHub, GitHubError, type Repository, SYNC_PR_LABEL } from "./lib/github.ts";
 
 const OWNER = "oh-my-omp";
 const SHARED_REPO = "shared";
@@ -123,9 +123,11 @@ async function syncRepository(gh: GitHub, repo: Repository, baseOverride: string
 	const body = prBody(commit, read.declaration, stale);
 	if (open !== null) {
 		await gh.updatePull(repo.name, open.number, { title, body });
+		await gh.addLabels(repo.name, open.number, [SYNC_PR_LABEL]);
 		return { kind: "updated", pr: open.url, files: stale };
 	}
 	const pr = await gh.createPull(repo.name, { head: branch, base, title, body });
+	await gh.addLabels(repo.name, pr.number, [SYNC_PR_LABEL]);
 	return { kind: "opened", pr: pr.url, files: stale };
 }
 

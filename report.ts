@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 import path from "node:path";
-import { GitHub } from "./lib/github.ts";
+import { CHECK_ISSUE_LABEL, GitHub } from "./lib/github.ts";
 import {
 	type CheckRun,
 	hostVersions,
@@ -140,7 +140,8 @@ async function track(gh: GitHub, target: Target, ctx: Context, observation: Obse
 		case "create": {
 			const { failure, fingerprint } = action.failed;
 			const body = bodyOf({ ctx, failure, versions, fingerprint, firstFailed: ctx.now.toISOString() });
-			return { kind: "created", issue: (await gh.createIssue(target.repo, { title: titleOf(ctx, failure, versions), body })).url };
+			const issue = await gh.createIssue(target.repo, { title: titleOf(ctx, failure, versions), body, labels: [CHECK_ISSUE_LABEL] });
+			return { kind: "created", issue: issue.url };
 		}
 		case "update-and-comment": {
 			const { failure, fingerprint } = action.failed;
