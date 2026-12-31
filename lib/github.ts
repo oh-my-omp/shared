@@ -3,6 +3,8 @@ import { z } from "@oh-my-pi/omptype/zod";
 
 const API = "https://api.github.com";
 
+export const AUTOFIX_LABEL = "omomp:autofix";
+
 export class GitHubError extends Error {
 	constructor(
 		readonly status: number,
@@ -127,6 +129,10 @@ export class GitHub {
 		return { number: pr.number, url: pr.html_url };
 	}
 
+	async addLabels(repo: string, number: number, labels: readonly string[]): Promise<void> {
+		await this.json(z.array(z.object({ name: z.string() })), "POST", `/repos/${this.owner}/${repo}/issues/${number}/labels`, { labels });
+	}
+
 	async updatePull(repo: string, number: number, o: { title?: string; body?: string; state?: "closed" }): Promise<void> {
 		await this.json(PULL, "PATCH", `/repos/${this.owner}/${repo}/pulls/${number}`, o);
 	}
@@ -140,7 +146,7 @@ export class GitHub {
 		}
 	}
 
-	async createIssue(repo: string, o: { title: string; body: string }): Promise<Issue> {
+	async createIssue(repo: string, o: { title: string; body: string; labels: readonly string[] }): Promise<Issue> {
 		return issueOf(await this.json(ISSUE, "POST", `/repos/${this.owner}/${repo}/issues`, o));
 	}
 
