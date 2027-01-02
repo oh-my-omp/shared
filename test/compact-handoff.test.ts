@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import type { AgentMessage, CompactionPreparation, FileOperations } from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentMessage, CompactionPreparation, FileOperations } from "@oh-my-pi/pi-agent-core";
 import type {
+	AgentSession,
 	AgentStartEvent,
 	AutoCompactionEndEvent,
 	AutoCompactionStartEvent,
@@ -15,6 +16,7 @@ import type {
 	SessionCompactingResult,
 	SessionEntry,
 } from "@oh-my-pi/pi-coding-agent";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
 	COMPACT_HANDOFF_REVISION,
 	COMPACT_REGISTRY_SYMBOL,
@@ -33,6 +35,8 @@ import {
 	releaseCompactionBarrier,
 	SharedCompactCoordinator,
 } from "../src/compact-handoff.ts";
+import { createDeltaStream } from "../src/context-delta.ts";
+import { getSharedRequestHead, REQUEST_HEAD_REVISION, REQUEST_HEAD_SOURCE } from "../src/request-head.ts";
 
 const REVISION_SHA256: Readonly<Record<number, string>> = {
 	2: "77037984eead661df466ec7524524e33e54efc0fbdd74e830b42ac5c15663c3b",
@@ -46,6 +50,7 @@ const REVISION_SHA256: Readonly<Record<number, string>> = {
 	10: "8cfb3d4b741cf4e48101e151c8de6a29364cd7a527ec84bd0efefbcd582fe0a2",
 	11: "224b82a1551b7a5d12cbe12eb9005f744896ccf5ff4f0b2403714fe810dd0ceb",
 	12: "21b55ecf780e9ef61643f6d95c8fd8716f1dd13d6a1d5e7bdc7d00a7db384412",
+	13: "d013e62f2e0fc48e01f17eae6ef6fd4769c4850f5212cf46f56d5e0b3b08367b",
 };
 
 type CompactHandoffModule = typeof import("../src/compact-handoff.ts");
@@ -58,6 +63,7 @@ function createMockHostRunner() {
 	const handlers = new Map<string, AnyHandler[]>();
 	const emit = () => {};
 	const warnings: string[] = [];
+	const sentMessages: { message: unknown; options: unknown }[] = [];
 
 	const add = (name: string, fn: AnyHandler) => {
 		const list = handlers.get(name) ?? [];
@@ -69,6 +75,9 @@ function createMockHostRunner() {
 		({
 			events: { emit },
 			logger: { warn: (msg: string) => warnings.push(msg) },
+			sendMessage(message: unknown, options: unknown) {
+				sentMessages.push({ message, options });
+			},
 			on(event: string, handler: AnyHandler) {
 				add(event, handler);
 			},
@@ -77,6 +86,7 @@ function createMockHostRunner() {
 	return {
 		createPluginApi,
 		warnings,
+		sentMessages,
 		count(event: string): number {
 			return handlers.get(event)?.length ?? 0;
 		},
@@ -84,6 +94,12 @@ function createMockHostRunner() {
 			const previous = [...(handlers.get("session_shutdown") ?? [])];
 			for (const h of previous) await h({ type: "session_shutdown", reason: "reload" }, ctx);
 			handlers.clear();
+		},
+		async emitSessionStart(ctx: ExtensionContext) {
+			for (const h of handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx);
+		},
+		async emitSessionShutdown(ctx: ExtensionContext, reason: "quit" | "reload" = "quit") {
+			for (const h of handlers.get("session_shutdown") ?? []) await h({ type: "session_shutdown", reason }, ctx);
 		},
 		async emitAutoStart(event: AutoCompactionStartEvent, ctx: ExtensionContext) {
 			for (const h of handlers.get("auto_compaction_start") ?? []) await h(event, ctx);
@@ -711,7 +727,18 @@ describe("compact-handoff", () => {
 			firstKeptEntryId: "u1",
 			tokensBefore: 300000,
 		};
-		const ctx = makeContext([u1, cmp1]);
+		const entries: SessionEntry[] = [u1, cmp1];
+		const ctx: ExtensionContext = {
+			cwd: "/repo",
+			sessionManager: {
+				getEntries: () => [...entries],
+				getBranch: () => [...entries],
+				getSessionFile: () => undefined,
+				getLeafId: () => entries.at(-1)?.id ?? null,
+				getEntry: (id: string) => entries.find((e) => e.id === id),
+			},
+			model: undefined,
+		} as unknown as ExtensionContext;
 
 		await runner.emitBeforeCompact(
 			{
@@ -842,5 +869,467 @@ describe("compact-handoff", () => {
 		const items = compactRes?.context ?? [];
 		expect(items).toContain("harness-provided [guided-plugin] Guided claim (after-reconcile)");
 		expect(items).toContain("guidance [guided-plugin]\n<guided-ref>\nline-1: after-reconcile\nline-2: keep active work\n</guided-ref>");
+	});
+
+	test("multi-compaction superseding updates kept tail block and retracts when plugin evaluates to null or plugin-managed", async () => {
+		const runner = createMockHostRunner();
+		const pi = runner.createPluginApi();
+		let mode: "delta" | "null" | "managed" = "delta";
+		let body = "intent-v1";
+
+		registerCompactHandoff(
+			pi,
+			defineStatefulHarnessHandoff<{ body: string; managed?: boolean }>({
+				pluginId: "multi-plugin",
+				captureState: () => {
+					if (mode === "null") return null;
+					return mode === "managed" ? { body, managed: true } : { body };
+				},
+				renderCompactPromptClaim: (s) => `Multi claim (${s.body})`,
+				renderPostCompactInjection: (s) =>
+					s.managed
+						? { source: "multi-plugin/state", delivery: "plugin-managed" }
+						: { source: "multi-plugin/state", delivery: "delta-stream", content: s.body },
+			}),
+		);
+
+		const u1: SessionEntry = {
+			type: "message",
+			id: "u1",
+			parentId: null,
+			timestamp: "2026-11-28T00:00:00.000Z",
+			message: { role: "user", content: "first", timestamp: 1 },
+		};
+		const cmp1: CompactionEntry = {
+			type: "compaction",
+			id: "cmp_m1",
+			parentId: "u1",
+			timestamp: "2026-11-28T00:01:00.000Z",
+			summary: "s1",
+			firstKeptEntryId: "u1",
+			tokensBefore: 1000,
+		};
+		const firstDeliver = await runner.emitBeforeAgentStart(
+			{ type: "before_agent_start", reason: "prompt", prompt: "go", systemPrompt: [] },
+			makeContext([u1, cmp1]),
+		);
+		expect(firstDeliver.length).toBe(1);
+		const v1Content = typeof firstDeliver[0]?.message === "object" ? String(firstDeliver[0].message.content) : "";
+		expect(v1Content).toContain("intent-v1");
+
+		const keptV1: SessionEntry = {
+			type: "custom_message",
+			id: "h1",
+			parentId: "cmp_m1",
+			timestamp: "2026-11-28T00:01:30.000Z",
+			customType: "omomp.shared.compact-handoff",
+			content: v1Content,
+			display: false,
+			attribution: "agent",
+		};
+		const cmp2: CompactionEntry = {
+			type: "compaction",
+			id: "cmp_m2",
+			parentId: "h1",
+			timestamp: "2026-11-28T00:02:00.000Z",
+			summary: "s2",
+			firstKeptEntryId: "h1",
+			tokensBefore: 1000,
+		};
+
+		const unchangedRes = await runner.emitBeforeAgentStart(
+			{ type: "before_agent_start", reason: "prompt", prompt: "same", systemPrompt: [] },
+			makeContext([u1, cmp1, keptV1, cmp2]),
+		);
+		expect(unchangedRes).toEqual([]);
+
+		body = "intent-v2";
+		const supersededRes = await runner.emitBeforeAgentStart(
+			{ type: "before_agent_start", reason: "prompt", prompt: "updated", systemPrompt: [] },
+			makeContext([u1, cmp1, keptV1, cmp2]),
+		);
+		expect(supersededRes.length).toBe(1);
+		const v2Content = typeof supersededRes[0]?.message === "object" ? String(supersededRes[0].message.content) : "";
+		expect(v2Content).toContain("This reminder supersedes every earlier reminder from multi-plugin/state; only this one applies.");
+		expect(v2Content).toContain("intent-v2");
+
+		const keptV2: SessionEntry = {
+			type: "custom_message",
+			id: "h2",
+			parentId: "cmp_m2",
+			timestamp: "2026-11-28T00:02:30.000Z",
+			customType: "omomp.shared.compact-handoff",
+			content: v2Content,
+			display: false,
+			attribution: "agent",
+		};
+		mode = "null";
+		const retractedOnNull = await runner.emitBeforeAgentStart(
+			{ type: "before_agent_start", reason: "prompt", prompt: "null", systemPrompt: [] },
+			makeContext([u1, cmp1, keptV1, cmp2, keptV2]),
+		);
+		expect(retractedOnNull.length).toBe(1);
+		const retractText = typeof retractedOnNull[0]?.message === "object" ? String(retractedOnNull[0].message.content) : "";
+		expect(retractText).toContain("The earlier reminders from multi-plugin/state no longer apply.");
+
+		mode = "managed";
+		const retractedOnManaged = await runner.emitBeforeAgentStart(
+			{ type: "before_agent_start", reason: "prompt", prompt: "managed", systemPrompt: [] },
+			makeContext([u1, cmp1, keptV1, cmp2, keptV2]),
+		);
+		expect(retractedOnManaged.length).toBe(1);
+		const managedRetractText = typeof retractedOnManaged[0]?.message === "object" ? String(retractedOnManaged[0].message.content) : "";
+		expect(managedRetractText).toContain("The earlier reminders from multi-plugin/state no longer apply.");
+
+		const persistedRetract: SessionEntry = {
+			type: "custom_message",
+			id: "h3",
+			parentId: "h2",
+			timestamp: "2026-11-28T00:03:00.000Z",
+			customType: "omomp.shared.compact-handoff",
+			content: retractText,
+			display: false,
+			attribution: "agent",
+		};
+		expect(
+			await runner.emitBeforeAgentStart(
+				{ type: "before_agent_start", reason: "prompt", prompt: "after-retract", systemPrompt: [] },
+				makeContext([u1, cmp1, keptV1, cmp2, keptV2, persistedRetract]),
+			),
+		).toEqual([]);
+	});
+
+	test("branchCompacted returns false after reset_boundary and true after a later compaction", async () => {
+		const runner = createMockHostRunner();
+		const pi = runner.createPluginApi();
+		registerCompactHandoff(
+			pi,
+			defineStatefulHarnessHandoff<{ ok: true }>({
+				pluginId: "reset-plugin",
+				captureState: () => ({ ok: true }),
+				renderCompactPromptClaim: () => "Reset state",
+				renderPostCompactInjection: () => ({
+					source: "reset-plugin/state",
+					delivery: "delta-stream",
+					content: "active-after-compact",
+				}),
+			}),
+		);
+
+		const u1: SessionEntry = {
+			type: "message",
+			id: "u1",
+			parentId: null,
+			timestamp: "2026-11-29T00:00:00.000Z",
+			message: { role: "user", content: "before clear", timestamp: 1 },
+		};
+		const cmp1: CompactionEntry = {
+			type: "compaction",
+			id: "cmp_r1",
+			parentId: "u1",
+			timestamp: "2026-11-29T00:01:00.000Z",
+			summary: "s1",
+			firstKeptEntryId: "u1",
+			tokensBefore: 1000,
+		};
+		const reset: SessionEntry = {
+			type: "custom_message",
+			id: "rb1",
+			parentId: "cmp_r1",
+			timestamp: "2026-11-29T00:02:00.000Z",
+			customType: "reset",
+			content: "",
+			display: false,
+		} as unknown as SessionEntry;
+		Object.assign(reset, { type: "reset_boundary" });
+		const u2: SessionEntry = {
+			type: "message",
+			id: "u2",
+			parentId: "rb1",
+			timestamp: "2026-11-29T00:03:00.000Z",
+			message: { role: "user", content: "after clear", timestamp: 2 },
+		};
+		expect(
+			await runner.emitBeforeAgentStart(
+				{ type: "before_agent_start", reason: "prompt", prompt: "go", systemPrompt: [] },
+				makeContext([u1, cmp1, reset, u2]),
+			),
+		).toEqual([]);
+
+		const cmp2: CompactionEntry = {
+			type: "compaction",
+			id: "cmp_r2",
+			parentId: "u2",
+			timestamp: "2026-11-29T00:04:00.000Z",
+			summary: "s2",
+			firstKeptEntryId: "u2",
+			tokensBefore: 1000,
+		};
+		const afterSecondCompact = await runner.emitBeforeAgentStart(
+			{ type: "before_agent_start", reason: "prompt", prompt: "go2", systemPrompt: [] },
+			makeContext([u1, cmp1, reset, u2, cmp2]),
+		);
+		expect(afterSecondCompact.length).toBe(1);
+	});
+
+	test("attached AgentSession delivers before user prompt via beforeModelCall, handles agent.continue without before_agent_start, never wakes idle sessions, and detaches on shutdown", async () => {
+		const runner = createMockHostRunner();
+		const pi = runner.createPluginApi();
+		let body = "session-intent-v1";
+
+		registerCompactHandoff(
+			pi,
+			defineStatefulHarnessHandoff<{ body: string }>({
+				pluginId: "session-plugin",
+				captureState: () => ({ body }),
+				renderCompactPromptClaim: (s) => `Session claim (${s.body})`,
+				renderPostCompactInjection: (s) => ({
+					source: "session-plugin/state",
+					delivery: "delta-stream",
+					content: s.body,
+				}),
+			}),
+		);
+
+		const u1: SessionEntry = {
+			type: "message",
+			id: "u1",
+			parentId: null,
+			timestamp: "2026-11-30T00:00:00.000Z",
+			message: { role: "user", content: "old", timestamp: 1 },
+		};
+		const cmp1: CompactionEntry = {
+			type: "compaction",
+			id: "cmp_s1",
+			parentId: "u1",
+			timestamp: "2026-11-30T00:01:00.000Z",
+			summary: "summary-1",
+			firstKeptEntryId: "u1",
+			tokensBefore: 1000,
+		};
+		const entries: SessionEntry[] = [u1, cmp1];
+		const ctx: ExtensionContext = {
+			cwd: "/repo",
+			sessionManager: {
+				getEntries: () => [...entries],
+				getBranch: () => [...entries],
+				getSessionFile: () => undefined,
+				getLeafId: () => entries.at(-1)?.id ?? null,
+				getEntry: (id: string) => entries.find((e) => e.id === id),
+			},
+			model: undefined,
+		} as unknown as ExtensionContext;
+
+		const hooks = new Set<(signal: AbortSignal | undefined, context: { messages: AgentMessage[] }) => Promise<void> | void>();
+		const externalEvents: AgentEvent[] = [];
+		const stateMessages: AgentMessage[] = [
+			{ role: "compactionSummary", summary: "summary-1", tokensBefore: 1000, timestamp: 1 } as unknown as AgentMessage,
+			{ role: "user", content: "old", timestamp: 2 },
+		];
+		const mockSession = {
+			sessionManager: ctx.sessionManager,
+			agent: {
+				state: { messages: stateMessages },
+				addBeforeModelCallHook(hook: (signal: AbortSignal | undefined, context: { messages: AgentMessage[] }) => Promise<void> | void) {
+					hooks.add(hook);
+					return () => {
+						hooks.delete(hook);
+					};
+				},
+				emitExternalEvent(event: AgentEvent) {
+					externalEvents.push(event);
+					if (event.type === "message_end") stateMessages.push(event.message);
+				},
+			},
+		} as unknown as AgentSession;
+
+		AgentRegistry.resetGlobalForTests();
+		AgentRegistry.global().register({
+			id: "main-test",
+			displayName: "main-test",
+			kind: "main",
+			status: "idle",
+			session: mockSession,
+		});
+
+		try {
+			await runner.emitSessionStart(ctx);
+			await runner.emitBeforeCompact(
+				{
+					type: "session_before_compact",
+					preparation: makePreparation(makeFileOps([])),
+					branchEntries: [u1],
+					signal: new AbortController().signal,
+				},
+				ctx,
+			);
+			await runner.emitAutoStart({ type: "auto_compaction_start", reason: "overflow", action: "remote" }, ctx);
+			await runner.emitCompact({ type: "session_compact", compactionEntry: cmp1, fromExtension: false }, ctx);
+			expect(runner.sentMessages).toEqual([]);
+			expect(hooks.size).toBe(1);
+
+			const beforeAgentStartRes = await runner.emitBeforeAgentStart(
+				{ type: "before_agent_start", reason: "prompt", prompt: "new prompt", systemPrompt: [] },
+				ctx,
+			);
+			expect(beforeAgentStartRes).toEqual([]);
+			expect(hooks.size).toBe(1);
+
+			const newUserPrompt: AgentMessage = { role: "user", content: "new prompt", timestamp: 3 };
+			const currentContext = { messages: [...stateMessages, newUserPrompt] };
+			for (const hook of hooks) await hook(undefined, currentContext);
+
+			expect(currentContext.messages.length).toBe(4);
+			expect(currentContext.messages[2]?.role).toBe("custom");
+			expect(currentContext.messages[3]).toBe(newUserPrompt);
+			expect(externalEvents.map((e) => e.type)).toEqual(["message_start", "message_end"]);
+			expect(stateMessages.length).toBe(3);
+			expect(String((stateMessages[2] as { content: string }).content)).toContain("session-intent-v1");
+
+			for (const hook of hooks) await hook(undefined, currentContext);
+			expect(currentContext.messages.length).toBe(4);
+			expect(externalEvents.length).toBe(2);
+
+			body = "session-intent-v2";
+			const cmp2: CompactionEntry = {
+				type: "compaction",
+				id: "cmp_s2",
+				parentId: "cmp_s1",
+				timestamp: "2026-11-30T00:02:00.000Z",
+				summary: "summary-2",
+				firstKeptEntryId: "u1",
+				tokensBefore: 1000,
+			};
+			entries.push(cmp2);
+			const anthropicFold: AgentMessage[] = [
+				{
+					role: "compactionSummary",
+					summary: "summary-2",
+					tokensBefore: 1000,
+					timestamp: 4,
+					providerPayload: { type: "anthropicCompaction", provider: "anthropic", content: "summary-2", signature: "sig" },
+				} as unknown as AgentMessage,
+				{ role: "assistant", content: [], stopReason: "toolUse", timestamp: 5 } as unknown as AgentMessage,
+				{ role: "toolResult", toolCallId: "t1", toolName: "read", content: [], isError: false, timestamp: 6 } as unknown as AgentMessage,
+			];
+			stateMessages.length = 0;
+			stateMessages.push(...anthropicFold);
+
+			await runner.emitCompact({ type: "session_compact", compactionEntry: cmp2, fromExtension: false }, ctx);
+			expect(hooks.size).toBe(1);
+
+			const continueContext = { messages: [...stateMessages] };
+			for (const hook of hooks) await hook(undefined, continueContext);
+			expect(continueContext.messages.length).toBe(4);
+			expect(continueContext.messages[3]?.role).toBe("custom");
+			expect(String((continueContext.messages[3] as { content: string }).content)).toContain("session-intent-v2");
+
+			AgentRegistry.global().unregister("main-test");
+			await runner.emitSessionShutdown(ctx);
+			expect(hooks.size).toBe(0);
+
+			const toolResultSessionMsgs: AgentMessage[] = [
+				{ role: "compactionSummary", summary: "s", tokensBefore: 100, timestamp: 1 } as unknown as AgentMessage,
+				{ role: "assistant", content: [], stopReason: "toolUse", timestamp: 2 } as unknown as AgentMessage,
+			];
+			const toolResultCtxEntries: SessionEntry[] = [u1, cmp1];
+			const toolResultCtx = {
+				cwd: "/repo",
+				sessionManager: {
+					getEntries: () => [...toolResultCtxEntries],
+					getBranch: () => [...toolResultCtxEntries],
+					getSessionFile: () => undefined,
+					getLeafId: () => toolResultCtxEntries.at(-1)?.id ?? null,
+					getEntry: (id: string) => toolResultCtxEntries.find((e) => e.id === id),
+				},
+				model: undefined,
+			} as unknown as ExtensionContext;
+			const toolResultSession = {
+				sessionManager: toolResultCtx.sessionManager,
+				agent: {
+					state: { messages: toolResultSessionMsgs },
+					addBeforeModelCallHook(hook: (signal: AbortSignal | undefined, context: { messages: AgentMessage[] }) => Promise<void> | void) {
+						hooks.add(hook);
+						return () => {
+							hooks.delete(hook);
+						};
+					},
+					emitExternalEvent(event: AgentEvent) {
+						if (event.type === "message_end") toolResultSessionMsgs.push(event.message);
+					},
+				},
+			} as unknown as AgentSession;
+			AgentRegistry.global().register({
+				id: "tool-result-test",
+				displayName: "tool-result-test",
+				kind: "main",
+				status: "idle",
+				session: toolResultSession,
+			});
+			await runner.emitSessionStart(toolResultCtx);
+			const trailingToolResult: AgentMessage = {
+				role: "toolResult",
+				toolCallId: "tr1",
+				toolName: "read",
+				content: [],
+				isError: false,
+				timestamp: 3,
+			} as unknown as AgentMessage;
+			const promptAfterToolResult: AgentMessage = { role: "user", content: "after tool", timestamp: 4 };
+			const toolLoopContext = { messages: [...toolResultSessionMsgs, trailingToolResult, promptAfterToolResult] };
+			for (const hook of hooks) await hook(undefined, toolLoopContext);
+			expect(toolLoopContext.messages.length).toBe(5);
+			expect(toolLoopContext.messages[2]).toBe(trailingToolResult);
+			expect(toolLoopContext.messages[3]?.role).toBe("custom");
+			expect(toolLoopContext.messages[4]).toBe(promptAfterToolResult);
+			await runner.emitSessionShutdown(toolResultCtx);
+			expect(hooks.size).toBe(0);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	test("request-head dueAfterCompaction supersedes kept block using liveMessages without hasEffectiveBlock suppression", () => {
+		expect(REQUEST_HEAD_REVISION).toBe(4);
+		const head = getSharedRequestHead();
+		const ctx = makeContext([]);
+		head.store.sessions.set(ctx.sessionManager, {
+			deltas: createDeltaStream(REQUEST_HEAD_SOURCE),
+			offered: undefined,
+			returned: undefined,
+			later: undefined,
+			intended: undefined,
+			told: undefined,
+			continuedDelta: { kind: "text", body: "head-v2" },
+			dispatched: undefined,
+			request: "recorded",
+			detach: undefined,
+		});
+		const liveV1: AgentMessage[] = [
+			{
+				role: "custom",
+				customType: REQUEST_HEAD_SOURCE,
+				content: `<system-reminder source="${REQUEST_HEAD_SOURCE}">\nhead-v1\n</system-reminder>`,
+				display: false,
+				attribution: "agent",
+				timestamp: 1,
+			},
+		];
+		const updated = head.dueAfterCompaction(ctx, liveV1);
+		expect(updated.length).toBe(1);
+		expect(updated[0]).toContain("This reminder supersedes every earlier reminder");
+		expect(updated[0]).toContain("head-v2");
+
+		const liveV2: AgentMessage[] = [
+			{
+				role: "custom",
+				customType: REQUEST_HEAD_SOURCE,
+				content: updated[0] ?? "",
+				display: false,
+				attribution: "agent",
+				timestamp: 2,
+			},
+		];
+		expect(head.dueAfterCompaction(ctx, liveV2)).toEqual([]);
 	});
 });

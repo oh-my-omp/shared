@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionEntry, CustomMessageEntry, ExtensionContext, SessionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent";
-import { createDeltaStream, type Delta } from "../src/context-delta.ts";
+import { createDeltaStream, type Delta, inMessages } from "../src/context-delta.ts";
 
 const SOURCE = "probe/delta";
 const BODY_ONE = "first body";
@@ -143,6 +143,63 @@ describe("atPrompt", () => {
 		const kept = customEntry(dropped.id, SOURCE, firstBlock(SOURCE, BODY_ONE));
 		const compaction = compactionEntry(kept.id, kept.id);
 		expect(stream.atPrompt(contextOf([dropped, kept, compaction]), text(BODY_ONE))).toBeUndefined();
+	});
+
+	test("liveMessages overrides session context lookup for suppression, superseding, and retraction", () => {
+		const stream = createDeltaStream(SOURCE);
+		const reads = { entries: 0 };
+		const ctx = contextOf([userEntry(null, "hi")], undefined, reads);
+		const liveInitial: AgentMessage[] = [
+			{ role: "user", content: "hi", timestamp: 0 },
+			{ role: "custom", customType: SOURCE, content: firstBlock(SOURCE, BODY_ONE), display: false, attribution: "agent", timestamp: 1 },
+		];
+		expect(stream.atPrompt(ctx, text(BODY_ONE), liveInitial)).toBeUndefined();
+		expect(stream.atPrompt(ctx, text(BODY_TWO), liveInitial)?.message.content).toBe(supersedeBlock(SOURCE, BODY_TWO));
+		expect(stream.atPrompt(ctx, { kind: "none" }, liveInitial)?.message.content).toBe(retractionBlock(SOURCE));
+		const liveRetracted: AgentMessage[] = [
+			...liveInitial,
+			{ role: "custom", customType: SOURCE, content: retractionBlock(SOURCE), display: false, attribution: "agent", timestamp: 2 },
+		];
+		expect(stream.atPrompt(ctx, { kind: "none" }, liveRetracted)).toBeUndefined();
+		expect(reads.entries).toBe(0);
+	});
+});
+
+describe("inMessages", () => {
+	test("tracks absent, text, and retracted states while ignoring non-agent developer messages", () => {
+		expect(inMessages([{ role: "user", content: "hi", timestamp: 0 }], SOURCE)).toEqual({ kind: "absent" });
+		const userAttributedDev: AgentMessage = {
+			role: "developer",
+			content: firstBlock(SOURCE, BODY_ONE),
+			attribution: "user",
+			timestamp: 1,
+		};
+		expect(inMessages([userAttributedDev], SOURCE)).toEqual({ kind: "absent" });
+		const agentDev: AgentMessage = {
+			role: "developer",
+			content: firstBlock(SOURCE, BODY_ONE),
+			attribution: "agent",
+			timestamp: 2,
+		};
+		expect(inMessages([agentDev], SOURCE)).toEqual({ kind: "text", body: BODY_ONE });
+		const customSupersede: AgentMessage = {
+			role: "custom",
+			customType: "omomp.shared.compact-handoff",
+			content: supersedeBlock(SOURCE, BODY_TWO),
+			display: false,
+			attribution: "agent",
+			timestamp: 3,
+		};
+		expect(inMessages([agentDev, customSupersede], SOURCE)).toEqual({ kind: "text", body: BODY_TWO });
+		const customRetract: AgentMessage = {
+			role: "custom",
+			customType: SOURCE,
+			content: retractionBlock(SOURCE),
+			display: false,
+			attribution: "agent",
+			timestamp: 4,
+		};
+		expect(inMessages([agentDev, customSupersede, customRetract], SOURCE)).toEqual({ kind: "retracted" });
 	});
 });
 

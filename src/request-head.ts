@@ -1,14 +1,14 @@
-import { type Agent, type WireTools, wireModelKey, wireToolsHash } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, type WireTools, wireModelKey, wireToolsHash } from "@oh-my-pi/pi-agent-core";
 import type { ToolChoice } from "@oh-my-pi/pi-ai";
 import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { headHashes, type PersistedHead, type PersistedHeadData, persistedHeadOf } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { structuredPatchHunks } from "@oh-my-pi/pi-natives";
 import { type CompactHostContext, deliverAfterCompaction, getSharedCompactCoordinator, hostKeyOf, sessionOf } from "./compact-handoff.ts";
-import { createDeltaStream, type Delta, type DeltaStream, hasEffectiveBlock } from "./context-delta.ts";
+import { createDeltaStream, type Delta, type DeltaStream } from "./context-delta.ts";
 
 export const REQUEST_HEAD_SYMBOL = Symbol.for("omomp.shared.requestHead");
-export const REQUEST_HEAD_REVISION = 3;
+export const REQUEST_HEAD_REVISION = 4;
 export const REQUEST_HEAD_SOURCE = "omomp.shared/request-head";
 export const SENT_HEAD_ENTRY = "omomp.shared/sent-head";
 
@@ -398,10 +398,10 @@ export class SharedRequestHead {
 		return sameBlocks(prompt, offered) ? message : { systemPrompt: [...prompt], ...message };
 	}
 
-	dueAfterCompaction(ctx: CompactHostContext): string[] {
+	dueAfterCompaction(ctx: CompactHostContext, liveMessages?: readonly AgentMessage[]): string[] {
 		const state = this.store.sessions.get(ctx.sessionManager);
-		if (state?.continuedDelta === undefined || hasEffectiveBlock(ctx, REQUEST_HEAD_SOURCE)) return [];
-		const due = state.deltas.atPrompt(ctx, state.continuedDelta);
+		if (state?.continuedDelta === undefined) return [];
+		const due = state.deltas.atPrompt(ctx, state.continuedDelta, liveMessages);
 		return due === undefined ? [] : [due.message.content];
 	}
 
@@ -465,7 +465,7 @@ export function attachRequestHead(pi: ExtensionAPI): void {
 		}
 	};
 	pi.on("session_start", (_event, ctx) => getSharedRequestHead().attach(key, ctx, report));
-	deliverAfterCompaction(pi, REQUEST_HEAD_SOURCE, (ctx) => getSharedRequestHead().dueAfterCompaction(ctx));
+	deliverAfterCompaction(pi, REQUEST_HEAD_SOURCE, (ctx, liveMessages) => getSharedRequestHead().dueAfterCompaction(ctx, liveMessages));
 	pi.on("session_shutdown", (event, ctx) => {
 		getSharedRequestHead().detach(ctx);
 		if (event.reason === "reload") getSharedRequestHead().store.hosts.delete(key);

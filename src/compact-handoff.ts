@@ -12,10 +12,10 @@ import type {
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { createDeltaStream, type DeltaStream, hasEffectiveBlock, SHARED_CARRIER_TYPE } from "./context-delta.ts";
+import { createDeltaStream, type DeltaStream, SHARED_CARRIER_TYPE } from "./context-delta.ts";
 
 export const COMPACT_REGISTRY_SYMBOL = Symbol.for("omomp.shared.compactRegistry");
-export const COMPACT_HANDOFF_REVISION = 12;
+export const COMPACT_HANDOFF_REVISION = 13;
 export const OMP_SNAPCOMPACT_FILE_LIMIT = 20;
 
 export type CompactHostContext = Pick<ExtensionContext, "cwd" | "sessionManager" | "model" | "agent">;
@@ -420,17 +420,18 @@ type PreparedSnapshotState =
 	| { readonly kind: "ready"; readonly prepared: PreparedCompactHandoff }
 	| { readonly kind: "served"; readonly prepared: PreparedCompactHandoff };
 
-type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
-
 interface DeliveryPhase {
-	phase: "idle" | "preparing" | "running";
-	reason: AutoCompactionReason | undefined;
-	registered: boolean;
-	sources: ReadonlyMap<string, DueBlocks>;
 	readonly prompted: Set<string>;
 }
 
-type DueBlocks = (ctx: CompactHostContext) => readonly string[];
+type DueBlocks = (ctx: CompactHostContext, liveMessages?: readonly AgentMessage[]) => readonly string[];
+
+interface SessionDeliveryHook {
+	readonly detach: () => void;
+	readonly sourceMaps: Set<ReadonlyMap<string, DueBlocks>>;
+	isFallback: boolean;
+	ctx: CompactHostContext;
+}
 
 interface SessionCompactionState {
 	barrier: BarrierKind | null;
@@ -444,20 +445,26 @@ interface SessionCompactionState {
 interface CompactHandoffStore {
 	readonly contributions: Map<string, ErasedContribution>;
 	readonly deltaStreams: Map<string, DeltaStream>;
+	lastDeltaSourceByPlugin?: Map<string, string>;
 	readonly attachedEvents: WeakMap<object, Set<string>>;
 	readonly prunedPreparations: WeakSet<object>;
 	readonly sessionStates: WeakMap<object, SessionCompactionState>;
 	readonly runtimeFlagsBySession: WeakMap<object, Readonly<Record<string, unknown>>>;
+	deliveryHooksBySession?: WeakMap<AgentSession, SessionDeliveryHook>;
+	deliveryHooksByManager?: WeakMap<object, SessionDeliveryHook>;
 }
 
 function createStore(): CompactHandoffStore {
 	return {
 		contributions: new Map(),
 		deltaStreams: new Map(),
+		lastDeltaSourceByPlugin: new Map(),
 		attachedEvents: new WeakMap(),
 		prunedPreparations: new WeakSet(),
 		sessionStates: new WeakMap(),
 		runtimeFlagsBySession: new WeakMap(),
+		deliveryHooksBySession: new WeakMap(),
+		deliveryHooksByManager: new WeakMap(),
 	};
 }
 
@@ -504,6 +511,7 @@ export class SharedCompactCoordinator {
 	resetForTest(): void {
 		this.store.contributions.clear();
 		this.store.deltaStreams.clear();
+		this.store.lastDeltaSourceByPlugin?.clear();
 	}
 
 	listPluginIds(): readonly string[] {
@@ -615,59 +623,107 @@ export class SharedCompactCoordinator {
 
 	#deliveryPhase(sessionManager: object): DeliveryPhase {
 		const st = this.#getSessionState(sessionManager);
-		st.delivery ??= { phase: "idle", reason: undefined, registered: false, sources: new Map(), prompted: new Set() };
+		st.delivery ??= { prompted: new Set() };
 		return st.delivery;
 	}
 
-	notePhase(ctx: CompactHostContext, phase: DeliveryPhase["phase"]): void {
-		const delivery = this.#deliveryPhase(ctx.sessionManager);
-		delivery.phase = phase;
-		if (phase !== "preparing") delivery.prompted.clear();
+	#lastDeltaSources(): Map<string, string> {
+		this.store.lastDeltaSourceByPlugin ??= new Map();
+		return this.store.lastDeltaSourceByPlugin;
+	}
+
+	#deliveryHooksBySession(): WeakMap<AgentSession, SessionDeliveryHook> {
+		this.store.deliveryHooksBySession ??= new WeakMap();
+		return this.store.deliveryHooksBySession;
+	}
+
+	#deliveryHooksByManager(): WeakMap<object, SessionDeliveryHook> {
+		this.store.deliveryHooksByManager ??= new WeakMap();
+		return this.store.deliveryHooksByManager;
 	}
 
 	notePrompted(ctx: CompactHostContext, source: string): void {
 		this.#deliveryPhase(ctx.sessionManager).prompted.add(source);
 	}
 
-	noteAutoCompaction(ctx: CompactHostContext, reason: AutoCompactionReason): void {
-		this.#deliveryPhase(ctx.sessionManager).reason = reason;
-	}
-
-	dueMessage(sources: ReadonlyMap<string, DueBlocks>, ctx: CompactHostContext, skipped: ReadonlySet<string>) {
+	dueMessage(
+		sources: ReadonlyMap<string, DueBlocks>,
+		ctx: CompactHostContext,
+		skipped: ReadonlySet<string>,
+		liveMessages?: readonly AgentMessage[],
+	) {
 		if (!branchCompacted(ctx)) return undefined;
 		const blocks: string[] = [];
-		for (const [source, due] of sources) if (!skipped.has(source)) blocks.push(...due(ctx));
+		for (const [source, due] of sources) if (!skipped.has(source)) blocks.push(...due(ctx, liveMessages));
 		if (blocks.length === 0) return undefined;
 		return { customType: SHARED_CARRIER_TYPE, content: blocks.join("\n\n"), display: false, attribution: "agent" as const };
 	}
 
-	queueForNextStep(sources: ReadonlyMap<string, DueBlocks>, ctx: CompactHostContext): void {
-		const queue = sessionOf(ctx)?.yieldQueue;
-		if (queue === undefined) return;
-		const delivery = this.#deliveryPhase(ctx.sessionManager);
-		delivery.sources = sources;
-		if (!delivery.registered) {
-			delivery.registered = true;
-			queue.register<true>(POST_COMPACT_QUEUE, {
-				skipIdleFlush: true,
-				build: () => {
-					const message = getSharedCompactCoordinator().dueMessage(delivery.sources, ctx, NOTHING_SKIPPED);
-					return message === undefined ? null : { role: "custom", ...message, timestamp: Date.now() };
-				},
-			});
+	ensureDeliveryHook(ctx: CompactHostContext, sources?: ReadonlyMap<string, DueBlocks>): void {
+		const session = sessionOf(ctx);
+		if (session === undefined) return;
+		const bySession = this.#deliveryHooksBySession();
+		const byManager = this.#deliveryHooksByManager();
+		const existing = bySession.get(session);
+		if (existing !== undefined) {
+			existing.ctx = ctx;
+			if (sources !== undefined) {
+				if (existing.isFallback) {
+					existing.sourceMaps.clear();
+					existing.isFallback = false;
+				}
+				existing.sourceMaps.add(sources);
+			}
+			byManager.set(ctx.sessionManager, existing);
+			return;
 		}
-		queue.enqueue(POST_COMPACT_QUEUE, true);
+		const sourceMaps = new Set<ReadonlyMap<string, DueBlocks>>();
+		const isFallback = sources === undefined;
+		if (sources !== undefined) sourceMaps.add(sources);
+		else sourceMaps.add(new Map([[HANDOFF_SOURCE, (c, liveMessages) => this.dueHandoffs(c, liveMessages)]]));
+		let hookState!: SessionDeliveryHook;
+		const detach = session.agent.addBeforeModelCallHook((_signal, currentContext) => {
+			const activeCtx = hookState.ctx;
+			const delivery = this.#deliveryPhase(activeCtx.sessionManager);
+			const skipped = new Set(delivery.prompted);
+			delivery.prompted.clear();
+			const combined =
+				hookState.sourceMaps.size === 1
+					? hookState.sourceMaps.values().next().value
+					: new Map<string, DueBlocks>([...hookState.sourceMaps].flatMap((map) => [...map.entries()]));
+			const message = combined ? this.dueMessage(combined, activeCtx, skipped, currentContext.messages) : undefined;
+			if (message === undefined) return;
+			const handoffMsg: AgentMessage = {
+				role: "custom",
+				...message,
+				timestamp: Date.now(),
+			};
+			let insertAt = Math.max(
+				computeSafePostCompactInsertIndex(currentContext.messages),
+				Math.min(session.agent.state.messages.length, currentContext.messages.length),
+			);
+			while (insertAt < currentContext.messages.length && currentContext.messages[insertAt]?.role === "toolResult") {
+				insertAt += 1;
+			}
+			session.agent.emitExternalEvent({ type: "message_start", message: handoffMsg });
+			session.agent.emitExternalEvent({ type: "message_end", message: handoffMsg });
+			currentContext.messages.splice(insertAt, 0, handoffMsg);
+		});
+		hookState = { detach, sourceMaps, isFallback, ctx };
+		bySession.set(session, hookState);
+		byManager.set(ctx.sessionManager, hookState);
 	}
 
-	steerAfterCompaction(pi: CompactExtensionAPI, sources: ReadonlyMap<string, DueBlocks>, ctx: CompactHostContext): void {
-		const delivery = this.#deliveryPhase(ctx.sessionManager);
-		const { reason } = delivery;
-		delivery.reason = undefined;
-		const retries = reason === "overflow" || reason === "incomplete";
-		const beforeFirstRequest = delivery.phase === "preparing" && reason === "threshold";
-		if (!retries && !beforeFirstRequest) return;
-		const message = this.dueMessage(sources, ctx, delivery.prompted);
-		if (message !== undefined) pi.sendMessage?.(message, { deliverAs: "steer" });
+	detachDeliveryHook(ctx: CompactHostContext): void {
+		const session = sessionOf(ctx);
+		const bySession = this.#deliveryHooksBySession();
+		const byManager = this.#deliveryHooksByManager();
+		const existing = (session !== undefined ? bySession.get(session) : undefined) ?? byManager.get(ctx.sessionManager);
+		if (existing === undefined) return;
+		existing.detach();
+		if (session !== undefined) bySession.delete(session);
+		byManager.delete(ctx.sessionManager);
+		byManager.delete(existing.ctx.sessionManager);
 	}
 
 	#getDeltaStream(source: string): DeltaStream {
@@ -776,7 +832,7 @@ export class SharedCompactCoordinator {
 		}
 	}
 
-	dueHandoffs(ctx: CompactHostContext): string[] {
+	dueHandoffs(ctx: CompactHostContext, liveMessages?: readonly AgentMessage[]): string[] {
 		if (!branchCompacted(ctx)) return [];
 		const liveCtx: CompactPluginContext = {
 			cwd: ctx.cwd,
@@ -785,20 +841,36 @@ export class SharedCompactCoordinator {
 			extensionCtx: ctx,
 			runtimeFlags: this.store.runtimeFlagsBySession.get(ctx.sessionManager),
 		};
+		const lastSources = this.#lastDeltaSources();
 		const deliveredBlocks: string[] = [];
 		for (const entry of this.store.contributions.values()) {
 			if (entry.kind !== "stateful-handoff") continue;
 			const captured = entry.evaluate(liveCtx);
-			if (captured === null || captured.injection.delivery !== "delta-stream") continue;
-			if (hasEffectiveBlock(ctx, captured.injection.source)) continue;
+			const prevSource = lastSources.get(entry.pluginId);
+			if (captured === null || captured.injection.delivery !== "delta-stream") {
+				if (prevSource !== undefined) {
+					const retraction = this.#getDeltaStream(prevSource).atPrompt(ctx, { kind: "none" }, liveMessages);
+					if (retraction) deliveredBlocks.push(retraction.message.content);
+				}
+				continue;
+			}
+			if (prevSource !== undefined && prevSource !== captured.injection.source) {
+				const retraction = this.#getDeltaStream(prevSource).atPrompt(ctx, { kind: "none" }, liveMessages);
+				if (retraction) deliveredBlocks.push(retraction.message.content);
+			}
+			lastSources.set(entry.pluginId, captured.injection.source);
 			const stream = this.#getDeltaStream(captured.injection.source);
-			const res = stream.atPrompt(ctx, { kind: "text", body: captured.injection.content });
+			const res = stream.atPrompt(ctx, { kind: "text", body: captured.injection.content }, liveMessages);
 			if (res) deliveredBlocks.push(res.message.content);
 		}
 		return deliveredBlocks;
 	}
 
 	handleBeforeAgentStart(ctx: CompactHostContext) {
+		if (sessionOf(ctx) !== undefined) {
+			this.ensureDeliveryHook(ctx);
+			return undefined;
+		}
 		const deliveredBlocks = this.dueHandoffs(ctx);
 		if (deliveredBlocks.length === 0) return undefined;
 		this.notePrompted(ctx, HANDOFF_SOURCE);
@@ -856,7 +928,7 @@ export class SharedCompactCoordinator {
 			);
 		}
 		if (claim("session_shutdown")) onReload(pi, () => this.store.attachedEvents.delete(key));
-		deliverAfterCompaction(pi, HANDOFF_SOURCE, (ctx) => getSharedCompactCoordinator().dueHandoffs(ctx));
+		deliverAfterCompaction(pi, HANDOFF_SOURCE, (ctx, liveMessages) => getSharedCompactCoordinator().dueHandoffs(ctx, liveMessages));
 	}
 
 	prepareSnapshot(ctx: CompactPluginContext, fileOpsPruneReport: FileOpsPruneReport): PreparedCompactHandoff {
@@ -905,8 +977,6 @@ export class SharedCompactCoordinator {
 }
 
 const HANDOFF_SOURCE = "omomp.shared/compact-handoff";
-const POST_COMPACT_QUEUE = "omomp.shared/post-compact";
-const NOTHING_SKIPPED: ReadonlySet<string> = new Set();
 const DUE_SOURCES_SYMBOL = Symbol.for("omomp.shared.postCompactSources");
 
 export function hostKeyOf(pi: Partial<Pick<ExtensionAPI, "events">>): object {
@@ -930,7 +1000,13 @@ export function sessionOf(ctx: Pick<ExtensionContext, "sessionManager">): AgentS
 }
 
 function branchCompacted(ctx: CompactHostContext): boolean {
-	return ctx.sessionManager.getBranch().some((entry) => entry.type === "compaction");
+	const branch = ctx.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry?.type === "compaction") return true;
+		if (entry?.type === "reset_boundary") return false;
+	}
+	return false;
 }
 
 function dueSources(): WeakMap<WeakKey, Map<string, DueBlocks>> {
@@ -951,19 +1027,17 @@ export function deliverAfterCompaction(pi: CompactExtensionAPI, source: string, 
 	}
 	const sources = new Map([[source, due]]);
 	hosts.set(hostKey, sources);
-	onReload(pi, () => hosts.delete(hostKey));
-	pi.on("before_agent_start", (_event, ctx) => {
-		getSharedCompactCoordinator().notePhase(ctx, "preparing");
-	});
-	pi.on("turn_start", (_event, ctx) => getSharedCompactCoordinator().notePhase(ctx, "running"));
-	pi.on("agent_end", (_event, ctx) => getSharedCompactCoordinator().notePhase(ctx, "idle"));
-	pi.on("auto_compaction_start", (event, ctx) => getSharedCompactCoordinator().noteAutoCompaction(ctx, event.reason));
+	const ensure = (ctx: CompactHostContext) => getSharedCompactCoordinator().ensureDeliveryHook(ctx, sources);
+	pi.on("session_start", (_event, ctx) => guarded(pi, "session_start", () => ensure(ctx)));
+	pi.on("before_agent_start", (_event, ctx) => guarded(pi, "before_agent_start", () => ensure(ctx)));
 	pi.on("session_before_compact", (_event, ctx) => {
-		guarded(pi, "session_before_compact", () => getSharedCompactCoordinator().queueForNextStep(sources, ctx));
+		guarded(pi, "session_before_compact", () => ensure(ctx));
 		return undefined;
 	});
-	pi.on("session_compact", (_event, ctx) => {
-		guarded(pi, "session_compact", () => getSharedCompactCoordinator().steerAfterCompaction(pi, sources, ctx));
+	pi.on("session_compact", (_event, ctx) => guarded(pi, "session_compact", () => ensure(ctx)));
+	pi.on("session_shutdown", (event, ctx) => {
+		guarded(pi, "session_shutdown", () => getSharedCompactCoordinator().detachDeliveryHook(ctx));
+		if (event.reason === "reload") hosts.delete(hostKey);
 	});
 }
 
