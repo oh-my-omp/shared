@@ -4,7 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AgentMessage, type CompactionPreparation, type FileOperations, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, ToolCall, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
-import { type ExtensionContext, type SessionEntry, z } from "@oh-my-pi/pi-coding-agent";
+import {
+	BTW_INJECT_MESSAGE_TYPE,
+	type CustomMessage,
+	type ExtensionContext,
+	type OptionNote,
+	type SessionEntry,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	z,
+} from "@oh-my-pi/pi-coding-agent";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { COMPACT_REGISTRY_SYMBOL, COMPACTION_PROMPT, getSharedCompactCoordinator } from "../src/compact-handoff.ts";
@@ -22,6 +30,7 @@ import {
 	renderUserIntentReference,
 	runUserIntentReconcile,
 	USER_INTENT_ENTRY,
+	USER_INTENT_REVISION,
 	USER_INTENT_ROLE,
 	USER_INTENT_SOURCE,
 	USER_INTENT_SYMBOL,
@@ -618,6 +627,558 @@ describe("shared clean-context reconciler loop, tools, and lifecycle", () => {
 		const failed = await coord.scheduleReconcile(failHarness.api, mainCtx(sm), { force: true });
 		expect(failed.kind).toBe("failed");
 		expect(readUserIntentView(sm.getBranch()).tail.length).toBe(3);
+	});
+
+	test("returns null from captureState when session is empty or has zero pre-cut human turns (no inactiveClaim black hole)", async () => {
+		const smEmpty = SessionManager.inMemory(workDir);
+		const harness = createHostHarness(smEmpty);
+		attachUserIntent(harness.api);
+
+		const emptyCompacting = await harness.emit("session.compacting", { sessionId: "empty", messages: [] }, mainCtx(smEmpty));
+		const emptyResult = emptyCompacting.find((item) => item !== undefined) as { context?: string[] } | undefined;
+		expect(emptyResult?.context?.some((line) => line.includes(USER_INTENT_SOURCE))).toBe(false);
+		expect(getSharedCompactCoordinator().dueHandoffs(mainCtx(smEmpty))).toEqual([]);
+
+		const smZeroPreCut = SessionManager.inMemory(workDir);
+		const u1 = smZeroPreCut.appendMessage(userMsg("Kept only turn"));
+		smZeroPreCut.appendCompaction("compact summary", undefined, u1, 1000);
+		const zeroPreCutCompacting = await harness.emit(
+			"session.compacting",
+			{ sessionId: "zero-precut", messages: [] },
+			mainCtx(smZeroPreCut),
+		);
+		const zeroPreCutResult = zeroPreCutCompacting.find((item) => item !== undefined) as { context?: string[] } | undefined;
+		expect(zeroPreCutResult?.context?.some((line) => line.includes(USER_INTENT_SOURCE))).toBe(false);
+		expect(getSharedCompactCoordinator().dueHandoffs(mainCtx(smZeroPreCut))).toEqual([]);
+	});
+
+	test("splits subagent vs main-session audience rendering and uses main-session framing in compaction guidance and handoff", async () => {
+		const sm = SessionManager.inMemory(workDir);
+		const u1 = sm.appendMessage(userMsg("Implement slice 2"));
+		const u2 = sm.appendMessage(userMsg("Do not touch compact-handoff"));
+		const kept = sm.appendMessage(userMsg("Keep latest turn"));
+		sm.appendCustomEntry(USER_INTENT_ENTRY, {
+			version: 1,
+			coveredThroughEntryId: u2,
+			groups: [
+				{
+					id: "g-active",
+					topic: "Slice 2",
+					status: "active",
+					summary: "Implement user-intent fixes",
+					anchors: [{ entryId: u1, quote: "Implement slice 2" }],
+				},
+				{
+					id: "g-done",
+					topic: "Old draft",
+					status: "completed",
+					summary: "Finished initial prototype",
+					anchors: [{ entryId: u1, quote: "Implement slice 2" }],
+				},
+			],
+			rulings: [
+				{
+					id: "r1",
+					summary: "Never touch compact-handoff",
+					anchors: [{ entryId: u2, quote: "Do not touch compact-handoff" }],
+				},
+			],
+			openQuestions: [{ id: "oq1", question: "Pending follow-up?" }],
+		});
+		const view = readUserIntentView(sm.getBranch());
+		const subagentRendered = renderUserIntentReference(view);
+		expect(subagentRendered).toContain("NOT a direct task instruction");
+		expect(subagentRendered).toContain("### Intent Groups");
+		expect(subagentRendered).not.toContain("### Active User Goals & Requests");
+
+		const mainRendered = renderUserIntentReference(view, { audience: "main-session" });
+		expect(mainRendered).not.toContain("NOT a direct task instruction");
+		expect(mainRendered).toContain("binding user directive in full force");
+		expect(mainRendered).toContain("NEVER re-ask questions or re-confirm choices already resolved");
+		expect(mainRendered).toContain("### Active User Goals & Requests");
+		expect(mainRendered).toContain("### Completed / Superseded Intent History");
+		expect(mainRendered).toContain("### Standing Rulings & Constraints");
+		expect(mainRendered).toContain("### Open Questions");
+
+		sm.appendCompaction("summary", undefined, kept, 2000);
+		const harness = createHostHarness(sm);
+		attachUserIntent(harness.api);
+		const compacting = await harness.emit("session.compacting", { sessionId: "aud", messages: [] }, mainCtx(sm));
+		const compactingRes = compacting.find((item) => item !== undefined) as { context?: string[] } | undefined;
+		const guidance = compactingRes?.context?.find((line) => line.startsWith(`guidance [${USER_INTENT_SOURCE}]\n`));
+		expect(guidance).toContain("binding user directive in full force");
+		expect(guidance).toContain("### Active User Goals & Requests");
+		const handoffs = getSharedCompactCoordinator().dueHandoffs(mainCtx(sm));
+		expect(handoffs.length).toBe(1);
+		expect(handoffs[0]).toContain("binding user directive in full force");
+		expect(handoffs[0]).toContain("### Active User Goals & Requests");
+		expect(handoffs[0]).toContain("### Completed / Superseded Intent History");
+	});
+
+	test("preserves OptionNote boolean/optional values, skipped booldeck cards, unchosen notes, and orphan notes", () => {
+		const notes: OptionNote[] = [
+			{ name: "card1", question: "Keep cache?", option: "Skip", text: "Need benchmark first" },
+			{
+				name: "mode",
+				question: "Which mode?",
+				option: "Legacy",
+				value: false,
+				unchosen: true,
+				text: "Too slow on large repos",
+			},
+			{ name: "mode", question: "Which mode?", option: "Fast", value: "fast", text: "Preferred default" },
+			{
+				name: "orphanCard",
+				question: "Enable telemetry?",
+				option: "Yes",
+				value: true,
+				unchosen: true,
+				text: "Skip for now",
+			},
+		];
+		const msg: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "ask-notes",
+			toolName: "ask",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			details: {
+				answers: [
+					{ name: "card1", question: "Keep cache?", answer: "" },
+					{ name: "mode", question: "Which mode?", answer: "Fast" },
+					{ name: "emptyNoNotes", question: "Optional?", answer: "" },
+				],
+				notes,
+			},
+			timestamp: Date.now(),
+		};
+		expect(extractAskAnswers(msg)).toEqual([
+			{ question: "Keep cache?", answer: "(skipped) [note: Skip — Need benchmark first]" },
+			{
+				question: "Which mode?",
+				answer: "Fast [note (unchosen: Legacy) — Too slow on large repos] [note: Fast — Preferred default]",
+			},
+			{ question: "Enable telemetry?", answer: "(skipped) [note (unchosen: Yes) — Skip for now]" },
+		]);
+	});
+
+	test("accepts undefined attribution user messages and custom_message/role:custom user initiators without leaking expanded SKILL.md", async () => {
+		const sm = SessionManager.inMemory(workDir);
+		const uNoAttr = sm.appendMessage(userMsg("Imported prompt without attribution", { attribution: undefined }));
+		sm.appendMessage(userMsg("Agent-attributed prompt", { attribution: "agent" }));
+		const skillChip = sm.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			"# Huge SKILL.md Body\nLONG_EXPANDED_SKILL_BODY_SHOULD_NOT_LEAK",
+			true,
+			{ name: "commit", path: "/skills/commit/SKILL.md", args: "--amend", __queueChipText: "/skill:commit --amend" },
+			"user",
+		);
+		const skillPrompt = sm.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			"LONG_EXPANDED_SKILL_BODY_2",
+			true,
+			{ name: "review", path: "/skills/review/SKILL.md", prompt: "/skill:review PR #68" },
+			"user",
+		);
+		const collabMsg: CustomMessage = {
+			role: "custom",
+			customType: "collab-prompt",
+			content: "Collab peer directive",
+			display: true,
+			attribution: "user",
+			timestamp: Date.now(),
+		};
+		const collabId = sm.appendMessage(collabMsg);
+		const btwId = sm.appendCustomMessageEntry(BTW_INJECT_MESSAGE_TYPE, "Quick side ruling", true, undefined, "user");
+		sm.appendCustomMessageEntry(BTW_INJECT_MESSAGE_TYPE, "Excluded btw", true, undefined, "user", undefined, true);
+		sm.appendCustomMessageEntry("custom-reminder", "Automated system notice", false, undefined, "agent");
+
+		const view = readUserIntentView(sm.getBranch());
+		expect(view.tail).toEqual([
+			{ kind: "user", entryId: uNoAttr, text: "Imported prompt without attribution" },
+			{ kind: "user", entryId: skillChip, text: "/skill:commit --amend" },
+			{ kind: "user", entryId: skillPrompt, text: "/skill:review PR #68" },
+			{ kind: "user", entryId: collabId, text: "Collab peer directive" },
+			{ kind: "user", entryId: btwId, text: "Quick side ruling" },
+		]);
+		expect(JSON.stringify(view.tail)).not.toContain("LONG_EXPANDED_SKILL_BODY");
+
+		const seenSearchToolOutputs: string[] = [];
+		let step = 0;
+		const outcome = await runUserIntentReconcile(mainCtx(sm), {
+			minTurns: 1,
+			ports: {
+				resolveModels: () => [TEST_ROLE_MODEL],
+				complete: (async (_model: Model, context: Context) => {
+					step += 1;
+					if (step === 1) {
+						return assistantMsg("", [
+							{ type: "toolCall", id: "sb", name: "search_branch", arguments: { query: "/skill:commit", role: "user" } },
+						]);
+					}
+					for (const msg of context.messages) {
+						if (msg.role === "toolResult" && msg.toolName === "search_branch") {
+							seenSearchToolOutputs.push(JSON.stringify(msg.content));
+						}
+					}
+					return assistantMsg("", [
+						{
+							type: "toolCall",
+							id: "cm",
+							name: "commit_user_intent",
+							arguments: {
+								groups: [
+									{
+										id: "g1",
+										topic: "Skill",
+										status: "active",
+										summary: "Run skill commit",
+										anchors: [{ entryId: skillChip, quote: "/skill:commit --amend" }],
+									},
+								],
+								rulings: [],
+								openQuestions: [],
+							},
+						},
+					]);
+				}) as unknown as typeof import("@oh-my-pi/pi-agent-core").instrumentedCompleteSimple,
+			},
+		});
+		expect(outcome.kind).toBe("committed");
+		expect(seenSearchToolOutputs[0]).toContain("/skill:commit --amend");
+		expect(seenSearchToolOutputs[0]).not.toContain("LONG_EXPANDED_SKILL_BODY");
+	});
+
+	test("extractHumanText preserves unclosed host tags and markdown code spans while stripping outside paired and self-closing host tags", () => {
+		expect(extractHumanText("Keep everything after <system-prompt> unclosed tag and <irc> too")).toBe(
+			"Keep everything after <system-prompt> unclosed tag and <irc> too",
+		);
+		expect(
+			extractHumanText(
+				[
+					"<system-reminder>",
+					"```",
+					"unclosed fence inside reminder",
+					"</system-reminder>",
+					"```xml",
+					"<system-reminder>keep inside fence</system-reminder>",
+					"```",
+					"Use `<irc>inline</irc>` and `<system-meta />` outside <system-tag /> here.",
+				].join("\n"),
+			),
+		).toBe(
+			[
+				"```xml",
+				"<system-reminder>keep inside fence</system-reminder>",
+				"```",
+				"Use `<irc>inline</irc>` and `<system-meta />` outside  here.",
+			].join("\n"),
+		);
+	});
+
+	test("honors reset_boundary, providerReplayThroughEntryId, and snapshotBeforeEntryId across compactions", () => {
+		const sm = SessionManager.inMemory(workDir);
+		const oldU1 = sm.appendMessage(userMsg("Old goal before clear"));
+		sm.appendMessage(assistantMsg("Old assistant before clear"));
+		sm.appendCustomEntry(USER_INTENT_ENTRY, {
+			version: 1,
+			coveredThroughEntryId: oldU1,
+			groups: [{ id: "g-old", topic: "Old", status: "active", summary: "Old goal", anchors: [{ entryId: oldU1, quote: "Old goal" }] }],
+			rulings: [],
+			openQuestions: [],
+		});
+		const oldKept = sm.appendMessage(userMsg("Old kept"));
+		sm.appendCompaction("old compact", undefined, oldKept, 1000);
+		sm.appendResetBoundary();
+
+		expect(compactionCutoffEntryId(sm.getBranch())).toBeUndefined();
+		expect(readUserIntentView(sm.getBranch())).toEqual({ snapshot: null, tail: [], latestHumanEntryId: null });
+		expect(getSharedCompactCoordinator().dueHandoffs(mainCtx(sm))).toEqual([]);
+
+		const harness = createHostHarness(sm);
+		attachUserIntent(harness.api);
+		expect(getSharedCompactCoordinator().dueHandoffs(mainCtx(sm))).toEqual([]);
+
+		const postResetU1 = sm.appendMessage(userMsg("Post-clear goal 1"));
+		const postResetU2 = sm.appendMessage(userMsg("Post-clear goal 2"));
+		const preCompactSnap: UserIntentSnapshot = {
+			version: 1,
+			coveredThroughEntryId: postResetU2,
+			groups: [
+				{
+					id: "g-new",
+					topic: "New",
+					status: "active",
+					summary: "Post-clear goal",
+					anchors: [{ entryId: postResetU1, quote: "Post-clear goal 1" }],
+				},
+			],
+			rulings: [],
+			openQuestions: [],
+		};
+		sm.appendCustomEntry(USER_INTENT_ENTRY, preCompactSnap);
+		const compId = sm.appendCompaction("remote replay compact", undefined, "", 2000, {
+			providerReplayThroughEntryId: postResetU1,
+		});
+		expect(compactionCutoffEntryId(sm.getBranch())).toBe(postResetU2);
+
+		const u3 = sm.appendMessage(userMsg("Post-compact turn 3"));
+		sm.appendCustomEntry(USER_INTENT_ENTRY, {
+			version: 1,
+			coveredThroughEntryId: u3,
+			groups: [
+				{
+					id: "g-bg",
+					topic: "Background",
+					status: "active",
+					summary: "Background post-compact summary",
+					anchors: [{ entryId: u3, quote: "Post-compact turn 3" }],
+				},
+			],
+			rulings: [],
+			openQuestions: [],
+		});
+
+		const cutOnlyView = readUserIntentView(sm.getBranch(), { untilEntryId: postResetU2 });
+		expect(cutOnlyView.snapshot).toBeNull();
+		expect(cutOnlyView.tail).toEqual([{ kind: "user", entryId: postResetU1, text: "Post-clear goal 1" }]);
+
+		const handoffView = readUserIntentView(sm.getBranch(), {
+			untilEntryId: postResetU2,
+			snapshotBeforeEntryId: compId,
+		});
+		expect(handoffView.snapshot).toEqual(preCompactSnap);
+		expect(handoffView.tail).toEqual([]);
+
+		const handoffs = getSharedCompactCoordinator().dueHandoffs(mainCtx(sm));
+		expect(handoffs.length).toBe(1);
+		expect(handoffs[0]).toContain("Post-clear goal");
+		expect(handoffs[0]).not.toContain("Background post-compact summary");
+		expect(handoffs[0]).not.toContain("Old goal");
+
+		const delta = buildReconcileDelta(sm.getBranch(), null);
+		expect(delta.turns.every((item) => item.turn.entryId !== oldU1 && item.turn.entryId !== oldKept)).toBe(true);
+		expect(delta.turns[0]?.precedingAssistant).toBeNull();
+	});
+
+	test("buildReconcileDelta scans followingAssistant backwards, falls back to ask toolCall summary, and biases precedingAssistant truncation to 35/65", async () => {
+		const sm = SessionManager.inMemory(workDir);
+		const headMarker = "H".repeat(1200);
+		const midMarker = "M".repeat(1000);
+		const tailQuestion = `TAIL_OPTIONS_${"T".repeat(1547)}`;
+		sm.appendMessage(assistantMsg(`${headMarker}${midMarker}${tailQuestion}`));
+		const u1 = sm.appendMessage(userMsg("A"));
+		sm.appendMessage(assistantMsg("Step 1: let me read files"));
+		sm.appendMessage(toolResultMsg("read", "TOOL_BODY_IGNORED"));
+		sm.appendMessage(assistantMsg("Final answer: applied A and waiting on B."));
+		const u2 = sm.appendMessage(userMsg("Proceed with question"));
+		sm.appendMessage(
+			assistantMsg("", [{ type: "toolCall", id: "ask-tc", name: "ask", arguments: { title: "Pick target", name: "target" } }]),
+		);
+		const a1 = sm.appendMessage(askToolResult("Pick target", "shared"));
+
+		const delta = buildReconcileDelta(sm.getBranch(), null);
+		expect(delta.turns[0]?.turn.entryId).toBe(u1);
+		expect(delta.turns[0]?.precedingAssistant).toContain(tailQuestion);
+		expect(delta.turns[0]?.precedingAssistant?.startsWith(`${"H".repeat(840)}…[`)).toBe(true);
+		expect(delta.turns[0]?.precedingAssistant?.endsWith(tailQuestion)).toBe(true);
+		expect(delta.turns[0]?.precedingAssistant).not.toContain("M");
+		expect(delta.turns[0]?.precedingAssistant?.length).toBeLessThanOrEqual(2450);
+		expect(delta.turns[0]?.followingAssistant).toBe("Final answer: applied A and waiting on B.");
+		expect(delta.turns[1]?.turn.entryId).toBe(u2);
+		expect(delta.turns[2]?.turn.entryId).toBe(a1);
+		expect(delta.turns[2]?.precedingAssistant).toContain("[toolCall: ask(");
+		expect(delta.turns[2]?.precedingAssistant).toContain("Pick target");
+
+		let capturedSystemPrompt = "";
+		await runUserIntentReconcile(mainCtx(sm), {
+			minTurns: 1,
+			ports: {
+				resolveModels: () => [TEST_ROLE_MODEL],
+				complete: (async (_model: Model, context: Context) => {
+					capturedSystemPrompt = context.systemPrompt?.join("\n") ?? "";
+					return assistantMsg("", [
+						{
+							type: "toolCall",
+							id: "c1",
+							name: "commit_user_intent",
+							arguments: { groups: [], rulings: [], openQuestions: [] },
+						},
+					]);
+				}) as unknown as typeof import("@oh-my-pi/pi-agent-core").instrumentedCompleteSimple,
+			},
+		});
+		expect(capturedSystemPrompt).toContain('kind: "ask"');
+		expect(capturedSystemPrompt).toContain("previousSnapshot.openQuestions");
+	});
+
+	test("preempts stale background reconcile on force, races matching in-flight against signal/timeout, re-runs pendingBackground, and invalidatesPrepared", async () => {
+		expect(USER_INTENT_REVISION).toBe(4);
+		const sm = SessionManager.inMemory(workDir);
+		const u1 = sm.appendMessage(userMsg("Turn 1"));
+		const u2 = sm.appendMessage(userMsg("Turn 2"));
+		const u3 = sm.appendMessage(userMsg("Turn 3"));
+
+		const bgGate = Promise.withResolvers<void>();
+		let callCount = 0;
+		const seenTargets: string[] = [];
+		const complete = async (_model: Model, context: Context, options: SimpleStreamOptions): Promise<AssistantMessage> => {
+			callCount += 1;
+			const myCall = callCount;
+			const userText = typeof context.messages[0]?.content === "string" ? context.messages[0].content : "";
+			const targetMatch = /"targetCoveredThroughEntryId":\s*"([^"]+)"/.exec(userText);
+			if (targetMatch?.[1]) seenTargets.push(targetMatch[1]);
+			if (myCall === 1) {
+				await new Promise<void>((resolve) => {
+					if (options.signal?.aborted) return resolve();
+					options.signal?.addEventListener("abort", () => resolve(), { once: true });
+					void bgGate.promise.then(resolve);
+				});
+				if (options.signal?.aborted) return { ...assistantMsg(""), stopReason: "aborted" } as AssistantMessage;
+			}
+			return assistantMsg("", [
+				{
+					type: "toolCall",
+					id: `c-${myCall}`,
+					name: "commit_user_intent",
+					arguments: {
+						groups: [
+							{
+								id: "g1",
+								topic: "Preempted",
+								status: "active",
+								summary: `Reconciled call ${myCall}`,
+								anchors: [{ entryId: u1, quote: "Turn 1" }],
+							},
+						],
+						rulings: [],
+						openQuestions: [],
+					},
+				},
+			]);
+		};
+
+		const harness = createHostHarness(sm);
+		const coordinator = attachUserIntent(harness.api, {
+			minTurns: 1,
+			compactTimeoutMs: 5000,
+			ports: {
+				resolveModels: () => [TEST_ROLE_MODEL],
+				complete: complete as unknown as typeof import("@oh-my-pi/pi-agent-core").instrumentedCompleteSimple,
+			},
+		});
+		const ctx = mainCtx(sm);
+
+		const bgPromise = coordinator.scheduleReconcile(harness.api, ctx);
+		const u4 = sm.appendMessage(userMsg("Turn 4 arrived after bg started"));
+		const prep: CompactionPreparation = {
+			firstKeptEntryId: u4,
+			messagesToSummarize: [] as AgentMessage[],
+			turnPrefixMessages: [] as AgentMessage[],
+			recentMessages: [] as AgentMessage[],
+			fileOps: { read: new Set(), edited: new Set(), written: new Set() } as FileOperations,
+			tokensBefore: 1000,
+			isSplitTurn: false,
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		};
+		await harness.emit("session_before_compact", { preparation: prep, branchEntries: sm.getBranch() }, ctx);
+		bgGate.resolve();
+		const bgOutcome = await bgPromise;
+		expect(bgOutcome.kind === "stale" || bgOutcome.kind === "skipped").toBe(true);
+		expect(seenTargets).toEqual([u3, u4]);
+		const afterPreemptSnap = readUserIntentView(sm.getBranch()).snapshot;
+		expect(afterPreemptSnap?.coveredThroughEntryId).toBe(u4);
+		expect(getSharedCompactCoordinator().getLastPrepared(sm)).toBeUndefined();
+
+		const u5 = sm.appendMessage(userMsg("Turn 5"));
+		const stuckGate = Promise.withResolvers<void>();
+		const followUpTargets: string[] = [];
+		coordinator.configure({
+			minTurns: 1,
+			ports: {
+				resolveModels: () => [TEST_ROLE_MODEL],
+				complete: (async (_model: Model, context: Context) => {
+					const userText = typeof context.messages[0]?.content === "string" ? context.messages[0].content : "";
+					const targetMatch = /"targetCoveredThroughEntryId":\s*"([^"]+)"/.exec(userText);
+					if (targetMatch?.[1]) followUpTargets.push(targetMatch[1]);
+					if (followUpTargets.length === 1) await stuckGate.promise;
+					return assistantMsg("", [
+						{
+							type: "toolCall",
+							id: "c-stuck",
+							name: "commit_user_intent",
+							arguments: { groups: [], rulings: [], openQuestions: [] },
+						},
+					]);
+				}) as unknown as typeof import("@oh-my-pi/pi-agent-core").instrumentedCompleteSimple,
+			},
+		});
+
+		const inFlightBg = coordinator.scheduleReconcile(harness.api, ctx);
+		const raceController = new AbortController();
+		const racePromise = coordinator.scheduleReconcile(harness.api, ctx, {
+			force: true,
+			timeoutMs: 25,
+			signal: raceController.signal,
+		});
+		const raceOutcome = await racePromise;
+		expect(raceOutcome).toEqual({ kind: "skipped", reason: "aborted" });
+
+		const u6 = sm.appendMessage(userMsg("Turn 6 queued for pendingBackground"));
+		const coalesced = coordinator.scheduleReconcile(harness.api, ctx);
+		expect(coalesced).toBe(inFlightBg);
+		stuckGate.resolve();
+		await inFlightBg;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(followUpTargets).toEqual([u5, u6]);
+		expect(readUserIntentView(sm.getBranch()).snapshot?.coveredThroughEntryId).toBe(u6);
+
+		const u7 = sm.appendMessage(userMsg("Turn 7 matching inFlight"));
+		const matchGate = Promise.withResolvers<void>();
+		coordinator.configure({
+			minTurns: 1,
+			compactTimeoutMs: 5000,
+			ports: {
+				resolveModels: () => [TEST_ROLE_MODEL],
+				complete: (async () => {
+					await matchGate.promise;
+					return assistantMsg("", [
+						{
+							type: "toolCall",
+							id: "c-match",
+							name: "commit_user_intent",
+							arguments: { groups: [], rulings: [], openQuestions: [] },
+						},
+					]);
+				}) as unknown as typeof import("@oh-my-pi/pi-agent-core").instrumentedCompleteSimple,
+			},
+		});
+		const prepMatch: CompactionPreparation = {
+			firstKeptEntryId: u7,
+			messagesToSummarize: [] as AgentMessage[],
+			turnPrefixMessages: [] as AgentMessage[],
+			recentMessages: [] as AgentMessage[],
+			fileOps: { read: new Set(), edited: new Set(), written: new Set() } as FileOperations,
+			tokensBefore: 1000,
+			isSplitTurn: false,
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		};
+		const matchingBg = coordinator.scheduleReconcile(harness.api, ctx);
+		const abortCtrl = new AbortController();
+		const abortedRace = coordinator.scheduleReconcile(harness.api, ctx, {
+			force: true,
+			timeoutMs: 5000,
+			signal: abortCtrl.signal,
+		});
+		abortCtrl.abort();
+		expect(await abortedRace).toEqual({ kind: "skipped", reason: "aborted" });
+
+		const compactJoin = harness.emit("session_before_compact", { preparation: prepMatch, branchEntries: sm.getBranch() }, ctx);
+		matchGate.resolve();
+		await Promise.all([matchingBg, compactJoin]);
+		expect(readUserIntentView(sm.getBranch()).snapshot?.coveredThroughEntryId).toBe(u7);
+		expect(getSharedCompactCoordinator().getLastPrepared(sm)).toBeUndefined();
+		expect(u2).toBeTruthy();
 	});
 });
 

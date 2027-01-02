@@ -3,9 +3,13 @@ import type { AssistantMessage, Context, Effort, Message, Model, Tool, ToolCall,
 import {
 	type AgentSession,
 	type AskToolDetails,
+	type CustomMessage,
 	type ExtensionAPI,
 	type ExtensionContext,
+	isUserTurnInitiator,
+	type OptionNote,
 	type SessionEntry,
+	SKILL_PROMPT_MESSAGE_TYPE,
 	z,
 	type zod,
 } from "@oh-my-pi/pi-coding-agent";
@@ -20,7 +24,7 @@ import {
 import { resolveOnlineRoleModels } from "./model-policy.ts";
 
 export const USER_INTENT_SYMBOL = Symbol.for("omomp.shared.userIntent");
-export const USER_INTENT_REVISION = 3;
+export const USER_INTENT_REVISION = 4;
 export const USER_INTENT_ENTRY = "omomp.shared/user-intent";
 export const USER_INTENT_SOURCE = "omomp.shared/user-intent";
 export const USER_INTENT_ROLE = "user-intent";
@@ -86,6 +90,13 @@ export interface UserIntentView {
 
 export interface ReadUserIntentOptions {
 	readonly untilEntryId?: string;
+	readonly snapshotBeforeEntryId?: string;
+}
+
+export type UserIntentAudience = "subagent" | "main-session";
+
+export interface RenderUserIntentOptions {
+	readonly audience?: UserIntentAudience;
 }
 
 export interface UserIntentDeltaTurn {
@@ -145,14 +156,17 @@ const DEFAULT_MIN_CHARS = 1200;
 const DEFAULT_MAX_STEPS = 6;
 const DEFAULT_BACKGROUND_TIMEOUT_MS = 45_000;
 const DEFAULT_COMPACT_TIMEOUT_MS = 15_000;
-const DEFAULT_NEARBY_ASSISTANT_CHARS = 1200;
+const DEFAULT_NEARBY_ASSISTANT_CHARS = 2400;
 const DEFAULT_EFFORT: Effort = ThinkingLevel.Low;
 const MAX_WINDOW_RADIUS = 6;
 const MAX_SEARCH_LIMIT = 20;
 const MAX_TOOL_OUTPUT_CHARS = 8000;
 
-const HOST_BLOCK_RE = /<\s*(irc|system-[a-z][a-z-]*|attachment|file|skill)(?![\w-])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
-const HOST_OPEN_RE = /<\s*(?:irc|system-[a-z][a-z-]*)(?![\w-])[^>]*>?/i;
+const FENCE_RE = /(?<=^|\n)[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]{0,3}\1[ \t]*(?=\n|$)|$)/g;
+const INLINE_CODE_RE = /(?<!`)(`+)(?:(?!\n\n)[\s\S])*?(?<!`)\1(?!`)/g;
+const HOST_BLOCK_RE =
+	/<\s*(irc|system-[a-z][a-z-]*|attachment|file|skill)(?![\w-])(?:[^>"']|"[^"]*"|'[^']*')*(?<!\/)>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+const HOST_SELF_CLOSING_RE = /<\s*(?:irc|system-[a-z][a-z-]*|attachment|file|skill)(?![\w-])(?:[^>"']|"[^"]*"|'[^']*')*\/\s*>/gi;
 const HOST_CLOSE_RE = /<\s*\/\s*(?:irc|system-[a-z][a-z-]*|attachment|file|skill)(?![\w-])[^>]*>/gi;
 const WIRE_REFERENCE_RE = /\$\$(?:IMG|VID|ATT|MDL|SEC)\d+\$\$/g;
 const SECRET_PLACEHOLDER_RE = /\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/g;
@@ -200,7 +214,18 @@ const snapshotSchema: zod.ZodLikeSchema<UserIntentSnapshot> = z.object({
 
 const hostAskDetailsSchema: zod.ZodLikeSchema<AskToolDetails> = z.object({
 	answers: z.array(z.object({ name: z.string(), question: z.string(), answer: z.string() })),
-	notes: z.array(z.object({ name: z.string(), question: z.string(), option: z.string(), value: z.string(), text: z.string() })).optional(),
+	notes: z
+		.array(
+			z.object({
+				name: z.string(),
+				question: z.string(),
+				option: z.string(),
+				value: z.union([z.string(), z.boolean()]).optional(),
+				unchosen: z.boolean().optional(),
+				text: z.string(),
+			}),
+		)
+		.optional(),
 	timedOut: z.boolean().optional(),
 });
 
@@ -279,8 +304,18 @@ const RECONCILER_SYSTEM_PROMPT = [
 	"- Preserve every active explicit constraint, scope qualifier, preference, override, and non-goal in `rulings` or `groups`, quoting exact human phrasing with `entryId` in `anchors`.",
 	"- Never invent requirements that the user did not state, and never treat assistant suggestions as user decisions unless the human explicitly accepted them.",
 	"- Later human turns and `ask` answers refine or override earlier ones.",
+	'- Incremental turns with `kind: "ask"` are already-answered user decisions (including any `[note: ...]` or `(skipped)` notes): fold their resolved choices and constraints into `groups` or `rulings` with `{ entryId, quote }` anchors and never list answered `ask` fields in `openQuestions`.',
+	"- Audit `previousSnapshot.openQuestions` on every run and retire any question that was answered, declined, bypassed, resolved by a later user turn or `ask` answer, or belongs to a `completed` or `superseded` group.",
+	'- Resolve short affirmative or referential replies (such as "yes", "好", "Option A", or "do that") via `precedingAssistant` or `read_branch_window` so the concrete decision is captured.',
 	"- When a user turn contains ambiguous pronouns, references earlier turns, or leaves completion status unclear, call `read_branch_window`, `search_branch`, or `session_query` (when available) to verify before committing.",
 	"- Finish by calling `commit_user_intent` once with the complete updated state (not a diff).",
+].join("\n");
+
+const MAIN_SESSION_REFERENCE_PREAMBLE = [
+	"Authoritative user intent and standing session rulings carried across compaction (replacing `## User Intent & Session Rulings` in the compaction summary).",
+	"Every `[active]` goal in `Active User Goals & Requests` and every item in `Standing Rulings & Constraints` is a binding user directive in full force unless explicitly overridden by a newer human turn in `Unreconciled Recent Human Inputs` or the kept tail.",
+	"NEVER re-ask questions or re-confirm choices already resolved in `Standing Rulings & Constraints`, `Active User Goals & Requests`, `Completed / Superseded Intent History`, `Unreconciled Recent Human Inputs`, or the kept tail; only `Open Questions` (if present and unanswered in newer turns) remain open.",
+	"Later human turns and `ask` answers refine or override earlier ones; verbatim anchors preserve exact user qualifiers.",
 ].join("\n");
 
 const REFERENCE_PREAMBLE = [
@@ -297,9 +332,9 @@ function foldLine(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-function truncateText(text: string, limit: number): string {
+function truncateText(text: string, limit: number, headRatio = 0.65): string {
 	if (text.length <= limit) return text;
-	const head = Math.ceil(limit * 0.65);
+	const head = Math.ceil(limit * headRatio);
 	const tail = limit - head;
 	return `${text.slice(0, head)}…[${text.length - limit} chars omitted]…${text.slice(text.length - tail)}`;
 }
@@ -315,15 +350,43 @@ function messageText(content: unknown): string {
 	return parts.join("\n");
 }
 
+function stripPlainHostArtifacts(text: string): string {
+	return text.replace(HOST_CLOSE_RE, "").replace(WIRE_REFERENCE_RE, "").replace(SECRET_PLACEHOLDER_RE, "");
+}
+
+function execAt(pattern: RegExp, input: string, position: number): RegExpExecArray | null {
+	pattern.lastIndex = position;
+	return pattern.exec(input);
+}
+
 export function extractHumanText(raw: string): string {
-	let text = raw;
-	for (let previous = ""; previous !== text; ) {
-		previous = text;
-		text = text.replace(HOST_BLOCK_RE, "");
+	const parts: string[] = [];
+	let position = 0;
+	while (position < raw.length) {
+		const candidates: readonly { readonly keep: boolean; readonly match: RegExpExecArray | null }[] = [
+			{ keep: true, match: execAt(FENCE_RE, raw, position) },
+			{ keep: true, match: execAt(INLINE_CODE_RE, raw, position) },
+			{ keep: false, match: execAt(HOST_BLOCK_RE, raw, position) },
+			{ keep: false, match: execAt(HOST_SELF_CLOSING_RE, raw, position) },
+		];
+		let earliest: { readonly keep: boolean; readonly match: RegExpExecArray } | null = null;
+		for (const candidate of candidates) {
+			if (candidate.match === null) continue;
+			if (earliest === null || candidate.match.index < earliest.match.index) {
+				earliest = { keep: candidate.keep, match: candidate.match };
+			}
+		}
+		if (earliest === null) {
+			parts.push(stripPlainHostArtifacts(raw.slice(position)));
+			break;
+		}
+		if (earliest.match.index > position) {
+			parts.push(stripPlainHostArtifacts(raw.slice(position, earliest.match.index)));
+		}
+		if (earliest.keep) parts.push(earliest.match[0]);
+		position = earliest.match.index + earliest.match[0].length;
 	}
-	const open = HOST_OPEN_RE.exec(text);
-	if (open !== null) text = text.slice(0, open.index);
-	return text.replace(HOST_CLOSE_RE, "").replace(WIRE_REFERENCE_RE, "").replace(SECRET_PLACEHOLDER_RE, "").trim();
+	return parts.join("").trim();
 }
 
 function isNonHumanAskDetails(details: unknown): boolean {
@@ -334,21 +397,49 @@ function isNonHumanAskDetails(details: unknown): boolean {
 	return NON_HUMAN_ASK_SOURCES.has(source) || NON_HUMAN_ASK_SOURCES.has(answeredBy);
 }
 
+function formatAskNote(note: OptionNote): string | null {
+	const text = foldLine(extractHumanText(note.text));
+	if (text === "") return null;
+	const option = foldLine(extractHumanText(note.option));
+	return note.unchosen === true ? `[note (unchosen: ${option}) — ${text}]` : `[note: ${option} — ${text}]`;
+}
+
 function hostAskAnswers(details: AskToolDetails): readonly AskAnswerRecord[] | null {
 	if (details.timedOut === true) return null;
 	const notes = details.notes ?? [];
+	const matchedNoteIndices = new Set<number>();
 	const answers: AskAnswerRecord[] = [];
 	for (const field of details.answers) {
+		const brackets: string[] = [];
+		for (let index = 0; index < notes.length; index++) {
+			const note = notes[index];
+			if (note === undefined || note.name !== field.name || note.question !== field.question) continue;
+			matchedNoteIndices.add(index);
+			const bracket = formatAskNote(note);
+			if (bracket !== null) brackets.push(bracket);
+		}
 		const answer = foldLine(extractHumanText(field.answer));
-		if (answer === "") continue;
-		const brackets = notes
-			.filter((note) => note.name === field.name && note.question === field.question)
-			.map((note) => {
-				const text = foldLine(extractHumanText(note.text));
-				return text === "" ? null : `[note: ${foldLine(note.option)} — ${text}]`;
-			})
-			.filter((value): value is string => value !== null);
-		answers.push({ question: foldLine(extractHumanText(field.question)), answer: [answer, ...brackets].join(" ") });
+		if (answer === "" && brackets.length === 0) continue;
+		const base = answer === "" ? "(skipped)" : answer;
+		answers.push({ question: foldLine(extractHumanText(field.question)), answer: [base, ...brackets].join(" ") });
+	}
+	const orphanGroups = new Map<string, { readonly question: string; readonly brackets: string[] }>();
+	for (let index = 0; index < notes.length; index++) {
+		if (matchedNoteIndices.has(index)) continue;
+		const note = notes[index];
+		if (note === undefined) continue;
+		const bracket = formatAskNote(note);
+		if (bracket === null) continue;
+		const key = `${note.name}\0${note.question}`;
+		const existing = orphanGroups.get(key);
+		if (existing !== undefined) {
+			existing.brackets.push(bracket);
+		} else {
+			orphanGroups.set(key, { question: foldLine(extractHumanText(note.question)) || note.name, brackets: [bracket] });
+		}
+	}
+	for (const group of orphanGroups.values()) {
+		answers.push({ question: group.question, answer: ["(skipped)", ...group.brackets].join(" ") });
 	}
 	return answers.length === 0 ? null : answers;
 }
@@ -391,11 +482,54 @@ export function parseUserIntentSnapshot(raw: unknown): UserIntentSnapshot | null
 	return parsed.success ? parsed.data : null;
 }
 
+function skillPromptCompactText(details: unknown): string {
+	if (!isRecord(details)) return "";
+	const chip = typeof details.__queueChipText === "string" ? details.__queueChipText.trim() : "";
+	if (chip !== "") return chip;
+	const prompt = typeof details.prompt === "string" ? details.prompt.trim() : "";
+	if (prompt !== "") return prompt;
+	const name = typeof details.name === "string" ? details.name.trim() : "";
+	const args = typeof details.args === "string" ? details.args.trim() : "";
+	if (name !== "" && args !== "") return `/skill:${name} ${args}`;
+	if (name !== "") return `/skill:${name}`;
+	return args;
+}
+
+function customMessageOf(entry: SessionEntry): CustomMessage | null {
+	if (entry.type === "custom_message") {
+		return {
+			role: "custom",
+			customType: entry.customType,
+			content: entry.content,
+			display: entry.display,
+			details: entry.details,
+			attribution: entry.attribution,
+			excludeFromContext: entry.excludeFromContext,
+			timestamp: 0,
+		};
+	}
+	if (entry.type === "message" && entry.message.role === "custom") {
+		return entry.message;
+	}
+	return null;
+}
+
+function customTurnText(custom: CustomMessage): string {
+	const raw = custom.customType === SKILL_PROMPT_MESSAGE_TYPE ? skillPromptCompactText(custom.details) : messageText(custom.content);
+	return extractHumanText(raw);
+}
+
 function humanTurnOf(entry: SessionEntry): RawHumanTurn | null {
+	const custom = customMessageOf(entry);
+	if (custom !== null) {
+		if (custom.excludeFromContext === true || !isUserTurnInitiator(custom)) return null;
+		const text = customTurnText(custom);
+		return text === "" ? null : { kind: "user", entryId: entry.id, text };
+	}
 	if (entry.type !== "message") return null;
 	const message = entry.message;
 	if (message.role === "user") {
-		if (message.attribution !== "user" || message.synthetic === true || message.parentIrc !== undefined) return null;
+		if (message.attribution === "agent" || message.synthetic === true || message.parentIrc !== undefined) return null;
 		const text = extractHumanText(messageText(message.content));
 		return text === "" ? null : { kind: "user", entryId: entry.id, text };
 	}
@@ -412,40 +546,83 @@ function assistantTextOf(entry: SessionEntry): string | null {
 	return text === "" ? null : text;
 }
 
+function askToolCallSummaryOf(entry: SessionEntry): string | null {
+	if (entry.type !== "message" || entry.message.role !== "assistant") return null;
+	if (!Array.isArray(entry.message.content)) return null;
+	const summaries: string[] = [];
+	for (const block of entry.message.content) {
+		if (!isRecord(block) || block.type !== "toolCall" || block.name !== "ask") continue;
+		const args = isRecord(block.arguments) ? foldLine(JSON.stringify(block.arguments)) : "";
+		summaries.push(args === "" ? "[toolCall: ask()]" : `[toolCall: ask(${args})]`);
+	}
+	return summaries.length === 0 ? null : summaries.join(" ");
+}
+
+type CompactionEntry = Extract<SessionEntry, { readonly type: "compaction" }>;
+
+function latestResetBoundaryIndex(branch: readonly SessionEntry[]): number {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		if (branch[index]?.type === "reset_boundary") return index;
+	}
+	return -1;
+}
+
+function latestCompactionEntry(
+	branch: readonly SessionEntry[],
+	startIdx: number,
+): { readonly entry: CompactionEntry; readonly index: number } | null {
+	for (let index = branch.length - 1; index >= startIdx; index--) {
+		const entry = branch[index];
+		if (entry?.type === "compaction") return { entry, index };
+	}
+	return null;
+}
+
 function latestValidSnapshot(
 	branch: readonly SessionEntry[],
 	idToIndex: ReadonlyMap<string, number>,
+	startIdx: number,
+	snapshotLimit: number,
+	coveredLimit: number,
 ): {
 	readonly snapshot: UserIntentSnapshot;
 	readonly coveredIndex: number;
 } | null {
-	for (let index = branch.length - 1; index >= 0; index--) {
+	for (let index = snapshotLimit - 1; index >= startIdx; index--) {
 		const entry = branch[index];
 		if (entry?.type !== "custom" || entry.customType !== USER_INTENT_ENTRY) continue;
 		const parsed = parseUserIntentSnapshot(entry.data);
 		if (parsed === null) continue;
 		const coveredIndex = idToIndex.get(parsed.coveredThroughEntryId);
-		if (coveredIndex === undefined) continue;
+		if (coveredIndex === undefined || coveredIndex < startIdx || coveredIndex >= coveredLimit) continue;
 		return { snapshot: parsed, coveredIndex };
 	}
 	return null;
 }
 
 export function compactionCutoffEntryId(branch: readonly SessionEntry[]): string | undefined {
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (entry?.type !== "compaction") continue;
-		if (entry.firstKeptEntryId && branch.some((candidate) => candidate.id === entry.firstKeptEntryId)) {
-			return entry.firstKeptEntryId;
+	const startIdx = latestResetBoundaryIndex(branch) + 1;
+	const latest = latestCompactionEntry(branch, startIdx);
+	if (latest === null) return undefined;
+	const { entry, index: compactionIdx } = latest;
+	if (entry.firstKeptEntryId !== "") {
+		for (let index = startIdx; index < compactionIdx; index++) {
+			if (branch[index]?.id === entry.firstKeptEntryId) return entry.firstKeptEntryId;
 		}
-		return entry.id;
+	} else if (typeof entry.providerReplayThroughEntryId === "string" && entry.providerReplayThroughEntryId !== "") {
+		for (let snapIdx = startIdx; snapIdx < compactionIdx; snapIdx++) {
+			if (branch[snapIdx]?.id === entry.providerReplayThroughEntryId) {
+				return branch[snapIdx + 1]?.id ?? entry.id;
+			}
+		}
 	}
-	return undefined;
+	return entry.id;
 }
 
 export function readUserIntentView(branch: readonly SessionEntry[], options?: ReadUserIntentOptions): UserIntentView {
+	const startIdx = latestResetBoundaryIndex(branch) + 1;
 	const idToIndex = new Map<string, number>();
-	for (let index = 0; index < branch.length; index++) {
+	for (let index = startIdx; index < branch.length; index++) {
 		const entry = branch[index];
 		if (entry !== undefined) idToIndex.set(entry.id, index);
 	}
@@ -453,8 +630,11 @@ export function readUserIntentView(branch: readonly SessionEntry[], options?: Re
 		options?.untilEntryId !== undefined && options.untilEntryId !== ""
 			? (idToIndex.get(options.untilEntryId) ?? branch.length)
 			: branch.length;
-	const found = latestValidSnapshot(branch, idToIndex);
-	const tailStart = found === null ? 0 : found.coveredIndex + 1;
+	const hasSnapshotBefore = options?.snapshotBeforeEntryId !== undefined && options.snapshotBeforeEntryId !== "";
+	const snapshotLimit = hasSnapshotBefore ? (idToIndex.get(options.snapshotBeforeEntryId) ?? cutoff) : cutoff;
+	const coveredLimit = hasSnapshotBefore ? snapshotLimit : cutoff;
+	const found = latestValidSnapshot(branch, idToIndex, startIdx, snapshotLimit, coveredLimit);
+	const tailStart = found === null ? startIdx : Math.max(startIdx, found.coveredIndex + 1);
 	const tail: RawHumanTurn[] = [];
 	for (let index = tailStart; index < cutoff; index++) {
 		const entry = branch[index];
@@ -491,22 +671,32 @@ function renderRawTurn(turn: RawHumanTurn): string {
 	}
 }
 
-export function renderUserIntentReference(view: UserIntentView): string | null {
+function renderGroupSection(heading: string, groups: readonly UserIntentGroup[]): string {
+	const lines: string[] = [heading];
+	for (const group of groups) {
+		lines.push(`- [${group.status}] **${group.topic}** (${group.id}): ${group.summary}`);
+		const anchors = renderAnchors(group.anchors);
+		if (anchors !== "") lines.push(anchors);
+	}
+	return lines.join("\n");
+}
+
+export function renderUserIntentReference(view: UserIntentView, options?: RenderUserIntentOptions): string | null {
 	if (view.snapshot === null && view.tail.length === 0) return null;
-	const sections: string[] = [REFERENCE_PREAMBLE];
+	const audience: UserIntentAudience = options?.audience ?? "subagent";
+	const sections: string[] = [audience === "main-session" ? MAIN_SESSION_REFERENCE_PREAMBLE : REFERENCE_PREAMBLE];
 	if (view.snapshot !== null) {
 		const { groups, rulings, openQuestions, coveredThroughEntryId } = view.snapshot;
 		sections.push(`Reconciled through entry: ${coveredThroughEntryId}`);
 		if (groups.length > 0) {
 			const active = groups.filter((group) => group.status === "active");
 			const inactive = groups.filter((group) => group.status !== "active");
-			const lines: string[] = ["### Intent Groups"];
-			for (const group of [...active, ...inactive]) {
-				lines.push(`- [${group.status}] **${group.topic}** (${group.id}): ${group.summary}`);
-				const anchors = renderAnchors(group.anchors);
-				if (anchors !== "") lines.push(anchors);
+			if (audience === "main-session") {
+				if (active.length > 0) sections.push(renderGroupSection("### Active User Goals & Requests", active));
+				if (inactive.length > 0) sections.push(renderGroupSection("### Completed / Superseded Intent History", inactive));
+			} else {
+				sections.push(renderGroupSection("### Intent Groups", [...active, ...inactive]));
 			}
-			sections.push(lines.join("\n"));
 		}
 		if (rulings.length > 0) {
 			const lines: string[] = ["### Standing Rulings & Constraints"];
@@ -550,10 +740,11 @@ export function buildReconcileDelta(
 	coveredThroughEntryId: string | null,
 	nearbyAssistantChars: number = DEFAULT_NEARBY_ASSISTANT_CHARS,
 ): UserIntentDelta {
-	let startIndex = 0;
+	const resetStart = latestResetBoundaryIndex(branch) + 1;
+	let startIndex = resetStart;
 	if (coveredThroughEntryId !== null) {
-		const idx = branch.findIndex((entry) => entry.id === coveredThroughEntryId);
-		if (idx >= 0) startIndex = idx + 1;
+		const idx = branch.findIndex((entry, index) => index >= resetStart && entry.id === coveredThroughEntryId);
+		if (idx >= resetStart) startIndex = idx + 1;
 	}
 	const humanIndices: { readonly index: number; readonly turn: RawHumanTurn }[] = [];
 	for (let index = startIndex; index < branch.length; index++) {
@@ -567,19 +758,25 @@ export function buildReconcileDelta(
 	for (let pos = 0; pos < humanIndices.length; pos++) {
 		const current = humanIndices[pos];
 		if (current === undefined) continue;
-		const prevBound = pos > 0 ? (humanIndices[pos - 1]?.index ?? -1) : Math.max(-1, current.index - 8);
+		const prevBound = pos > 0 ? (humanIndices[pos - 1]?.index ?? resetStart - 1) : Math.max(resetStart - 1, current.index - 8);
 		const nextBound = pos + 1 < humanIndices.length ? (humanIndices[pos + 1]?.index ?? branch.length) : branch.length;
 		let precedingAssistant: string | null = null;
+		let askCallFallback: string | null = null;
 		for (let i = current.index - 1; i > prevBound; i--) {
 			const entry = branch[i];
-			const text = entry === undefined ? null : assistantTextOf(entry);
+			if (entry === undefined) continue;
+			const text = assistantTextOf(entry);
 			if (text !== null) {
-				precedingAssistant = truncateText(text, nearbyAssistantChars);
+				precedingAssistant = truncateText(text, nearbyAssistantChars, 0.35);
 				break;
 			}
+			if (askCallFallback === null) askCallFallback = askToolCallSummaryOf(entry);
+		}
+		if (precedingAssistant === null && askCallFallback !== null) {
+			precedingAssistant = truncateText(askCallFallback, nearbyAssistantChars, 0.35);
 		}
 		let followingAssistant: string | null = null;
-		for (let i = current.index + 1; i < nextBound; i++) {
+		for (let i = nextBound - 1; i > current.index; i--) {
 			const entry = branch[i];
 			const text = entry === undefined ? null : assistantTextOf(entry);
 			if (text !== null) {
@@ -615,6 +812,25 @@ function summarizeEntryForTool(entry: SessionEntry): Record<string, unknown> {
 	}
 	if (entry.type === "custom" && entry.customType === USER_INTENT_ENTRY) {
 		return { entryId: entry.id, type: "user-intent-snapshot", data: entry.data };
+	}
+	const custom = customMessageOf(entry);
+	if (custom !== null) {
+		if (custom.excludeFromContext !== true && isUserTurnInitiator(custom)) {
+			return {
+				entryId: entry.id,
+				role: "user",
+				customType: custom.customType,
+				attribution: custom.attribution,
+				text: truncateText(customTurnText(custom), 1500),
+			};
+		}
+		return {
+			entryId: entry.id,
+			role: "custom",
+			customType: custom.customType,
+			attribution: custom.attribution,
+			...(custom.excludeFromContext === true ? { excludeFromContext: true } : {}),
+		};
 	}
 	if (entry.type !== "message") {
 		return { entryId: entry.id, type: entry.type };
@@ -662,11 +878,12 @@ function summarizeEntryForTool(entry: SessionEntry): Record<string, unknown> {
 function executeReadBranchWindow(branch: readonly SessionEntry[], rawArgs: unknown): string {
 	const parsed = readBranchWindowParams.safeParse(rawArgs);
 	if (!parsed.success) return `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`;
-	const index = branch.findIndex((entry) => entry.id === parsed.data.entryId);
-	if (index < 0) return `Entry "${parsed.data.entryId}" not found on the current main branch.`;
+	const resetStart = latestResetBoundaryIndex(branch) + 1;
+	const index = branch.findIndex((entry, idx) => idx >= resetStart && entry.id === parsed.data.entryId);
+	if (index < resetStart) return `Entry "${parsed.data.entryId}" not found on the current main branch.`;
 	const before = parsed.data.before ?? 2;
 	const after = parsed.data.after ?? 2;
-	const start = Math.max(0, index - before);
+	const start = Math.max(resetStart, index - before);
 	const end = Math.min(branch.length, index + after + 1);
 	const rows = branch.slice(start, end).map((entry) => summarizeEntryForTool(entry));
 	return truncateText(JSON.stringify({ centerEntryId: parsed.data.entryId, entries: rows }, null, 2), MAX_TOOL_OUTPUT_CHARS);
@@ -675,11 +892,12 @@ function executeReadBranchWindow(branch: readonly SessionEntry[], rawArgs: unkno
 function executeSearchBranch(branch: readonly SessionEntry[], rawArgs: unknown): string {
 	const parsed = searchBranchParams.safeParse(rawArgs);
 	if (!parsed.success) return `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`;
+	const resetStart = latestResetBoundaryIndex(branch) + 1;
 	const needle = parsed.data.query.toLowerCase();
 	const roleFilter = parsed.data.role ?? "all";
 	const limit = parsed.data.limit ?? 10;
 	const matches: Record<string, unknown>[] = [];
-	for (let index = branch.length - 1; index >= 0 && matches.length < limit; index--) {
+	for (let index = branch.length - 1; index >= resetStart && matches.length < limit; index--) {
 		const entry = branch[index];
 		if (entry === undefined) continue;
 		const summary = summarizeEntryForTool(entry);
@@ -958,8 +1176,17 @@ export async function runUserIntentReconcile(
 	return { kind: "failed", reason: failures.join("; ") || "reconcile failed" };
 }
 
+interface InFlightJob {
+	readonly jobId: number;
+	readonly targetEntryId: string;
+	readonly forced: boolean;
+	readonly controller: AbortController;
+	readonly promise: Promise<UserIntentReconcileOutcome>;
+}
+
 interface SessionJobState {
-	inFlight: { readonly controller: AbortController; readonly promise: Promise<UserIntentReconcileOutcome> } | null;
+	inFlight: InFlightJob | null;
+	pendingBackground: boolean;
 }
 
 interface UserIntentStore {
@@ -968,12 +1195,45 @@ interface UserIntentStore {
 	config: UserIntentReconcileConfig;
 }
 
+let nextReconcileJobId = 0;
+
 function createStore(): UserIntentStore {
 	return {
 		attachedHosts: new WeakSet(),
 		sessions: new WeakMap(),
 		config: {},
 	};
+}
+
+function raceReconcilePromise(
+	promise: Promise<UserIntentReconcileOutcome>,
+	signal: AbortSignal | undefined,
+): Promise<UserIntentReconcileOutcome> {
+	if (signal === undefined) return promise;
+	if (signal.aborted) return Promise.resolve({ kind: "skipped", reason: "aborted" });
+	return new Promise<UserIntentReconcileOutcome>((resolve) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			resolve({ kind: "skipped", reason: "aborted" });
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(outcome) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				resolve(outcome);
+			},
+			(error) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				resolve({ kind: "failed", reason: error instanceof Error ? error.message : String(error) });
+			},
+		);
+	});
 }
 
 export class SharedUserIntentCoordinator {
@@ -991,15 +1251,19 @@ export class SharedUserIntentCoordinator {
 	#sessionState(sessionManager: object): SessionJobState {
 		let state = this.store.sessions.get(sessionManager);
 		if (state === undefined) {
-			state = { inFlight: null };
+			state = { inFlight: null, pendingBackground: false };
 			this.store.sessions.set(sessionManager, state);
+		} else if (state.pendingBackground === undefined) {
+			state.pendingBackground = false;
 		}
 		return state;
 	}
 
 	abortSession(sessionManager: object): void {
 		const state = this.store.sessions.get(sessionManager);
-		if (state?.inFlight !== null && state?.inFlight !== undefined) {
+		if (state === undefined) return;
+		state.pendingBackground = false;
+		if (state.inFlight !== null) {
 			state.inFlight.controller.abort();
 			state.inFlight = null;
 		}
@@ -1012,7 +1276,30 @@ export class SharedUserIntentCoordinator {
 	): Promise<UserIntentReconcileOutcome> {
 		if (ctx.agent.kind !== "main") return Promise.resolve({ kind: "skipped", reason: "subagent" });
 		const state = this.#sessionState(ctx.sessionManager);
-		if (state.inFlight !== null) return state.inFlight.promise;
+		const branch = ctx.sessionManager.getBranch();
+		const liveTargetId = readUserIntentView(branch).tail.at(-1)?.entryId ?? null;
+		if (liveTargetId === null) return Promise.resolve({ kind: "noop" });
+
+		const forced = options?.force === true;
+		if (state.inFlight !== null) {
+			if (!forced) {
+				state.pendingBackground = true;
+				return state.inFlight.promise;
+			}
+			if (state.inFlight.targetEntryId === liveTargetId) {
+				const signals: AbortSignal[] = [];
+				if (options?.signal !== undefined) signals.push(options.signal);
+				if (options?.timeoutMs !== undefined) signals.push(AbortSignal.timeout(options.timeoutMs));
+				const waitSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+				return raceReconcilePromise(state.inFlight.promise, waitSignal);
+			}
+			const stale = state.inFlight;
+			state.inFlight = null;
+			state.pendingBackground = false;
+			stale.controller.abort();
+		}
+
+		const jobId = ++nextReconcileJobId;
 		const controller = new AbortController();
 		const external = options?.signal;
 		const onExternalAbort = () => controller.abort();
@@ -1022,7 +1309,7 @@ export class SharedUserIntentCoordinator {
 		}
 		const promise = runUserIntentReconcile(ctx, {
 			...this.store.config,
-			force: options?.force,
+			force: forced,
 			backgroundTimeoutMs: options?.timeoutMs ?? this.store.config.backgroundTimeoutMs,
 			signal: controller.signal,
 		})
@@ -1030,7 +1317,8 @@ export class SharedUserIntentCoordinator {
 				if (outcome.kind !== "committed") return outcome;
 				if (controller.signal.aborted) return { kind: "stale" };
 				const liveBranch = ctx.sessionManager.getBranch();
-				if (!liveBranch.some((entry) => entry.id === outcome.snapshot.coveredThroughEntryId)) {
+				const resetStart = latestResetBoundaryIndex(liveBranch) + 1;
+				if (!liveBranch.some((entry, idx) => idx >= resetStart && entry.id === outcome.snapshot.coveredThroughEntryId)) {
 					return { kind: "stale" };
 				}
 				const existing = readUserIntentView(liveBranch).snapshot;
@@ -1047,9 +1335,15 @@ export class SharedUserIntentCoordinator {
 			})
 			.finally(() => {
 				external?.removeEventListener("abort", onExternalAbort);
-				if (state.inFlight?.controller === controller) state.inFlight = null;
+				if (state.inFlight?.jobId !== jobId) return;
+				state.inFlight = null;
+				const shouldFollowUp = state.pendingBackground;
+				state.pendingBackground = false;
+				if (shouldFollowUp && !controller.signal.aborted && hasUserIntentDelta(ctx.sessionManager.getBranch(), this.store.config)) {
+					void this.scheduleReconcile(pi, ctx);
+				}
 			});
-		state.inFlight = { controller, promise };
+		state.inFlight = { jobId, targetEntryId: liveTargetId, forced, controller, promise };
 		return promise;
 	}
 
@@ -1059,9 +1353,10 @@ export class SharedUserIntentCoordinator {
 		if (this.store.attachedHosts.has(key)) return;
 		this.store.attachedHosts.add(key);
 
-		type CompactUserIntentState =
-			| { readonly kind: "empty" }
-			| { readonly kind: "content"; readonly guidance: string; readonly postCompact: string | null };
+		type CompactUserIntentState = {
+			readonly guidance: string;
+			readonly postCompact: string;
+		};
 
 		registerCompactHandoff(
 			pi,
@@ -1070,51 +1365,34 @@ export class SharedUserIntentCoordinator {
 				captureState(compactCtx) {
 					if (compactCtx.extensionCtx?.agent.kind !== "main") return null;
 					const branch = compactCtx.extensionCtx.sessionManager.getBranch();
-					const guidance = renderUserIntentReference(readUserIntentView(branch));
-					if (guidance === null) return { kind: "empty" };
+					const guidance = renderUserIntentReference(readUserIntentView(branch), { audience: "main-session" });
+					if (guidance === null) return null;
+					const startIdx = latestResetBoundaryIndex(branch) + 1;
+					const latestCompaction = latestCompactionEntry(branch, startIdx);
 					const cutoff = compactionCutoffEntryId(branch);
 					const postCompact = renderUserIntentReference(
-						readUserIntentView(branch, cutoff !== undefined ? { untilEntryId: cutoff } : undefined),
+						readUserIntentView(
+							branch,
+							cutoff !== undefined
+								? {
+										untilEntryId: cutoff,
+										...(latestCompaction !== null ? { snapshotBeforeEntryId: latestCompaction.entry.id } : {}),
+									}
+								: undefined,
+						),
+						{ audience: "main-session" },
 					);
-					return { kind: "content", guidance, postCompact };
+					if (postCompact === null) return null;
+					return { guidance, postCompact };
 				},
-				renderCompactPromptClaim(state) {
-					switch (state.kind) {
-						case "empty":
-							return "User intent & session rulings are owned out-of-band by `omomp.shared/user-intent` (currently empty); omit `## User Intent & Session Rulings`.";
-						case "content":
-							return "User intent & session rulings are owned out-of-band by `omomp.shared/user-intent` and re-injected post-compaction with any un-reconciled pre-cut tail; use `guidance [omomp.shared/user-intent]` below to judge relevance and retention across the remaining sections, and omit `## User Intent & Session Rulings` from the compaction summary.";
-						default: {
-							const unreachable: never = state;
-							return unreachable;
-						}
-					}
+				renderCompactPromptClaim() {
+					return "User intent & session rulings are owned out-of-band by `omomp.shared/user-intent` and re-injected post-compaction with any un-reconciled pre-cut tail; use `guidance [omomp.shared/user-intent]` below to judge relevance and retention across the remaining sections, and omit `## User Intent & Session Rulings` from the compaction summary.";
 				},
 				renderCompactGuidance(state) {
-					switch (state.kind) {
-						case "empty":
-							return null;
-						case "content":
-							return state.guidance;
-						default: {
-							const unreachable: never = state;
-							return unreachable;
-						}
-					}
+					return state.guidance;
 				},
 				renderPostCompactInjection(state) {
-					switch (state.kind) {
-						case "empty":
-							return { source: USER_INTENT_SOURCE, delivery: "plugin-managed" };
-						case "content":
-							return state.postCompact === null
-								? { source: USER_INTENT_SOURCE, delivery: "plugin-managed" }
-								: { source: USER_INTENT_SOURCE, delivery: "delta-stream", content: state.postCompact };
-						default: {
-							const unreachable: never = state;
-							return unreachable;
-						}
-					}
+					return { source: USER_INTENT_SOURCE, delivery: "delta-stream", content: state.postCompact };
 				},
 			}),
 		);
@@ -1127,8 +1405,10 @@ export class SharedUserIntentCoordinator {
 		pi.on("session_before_compact", async (event, ctx) => {
 			if (ctx.agent.kind !== "main") return undefined;
 			const timeoutMs = this.store.config.compactTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;
+			const beforeSnapId = readUserIntentView(ctx.sessionManager.getBranch()).snapshot?.coveredThroughEntryId ?? null;
 			const outcome = await this.scheduleReconcile(pi, ctx, { force: true, timeoutMs, signal: event.signal });
-			if (outcome.kind === "committed") {
+			const afterSnapId = readUserIntentView(ctx.sessionManager.getBranch()).snapshot?.coveredThroughEntryId ?? null;
+			if (outcome.kind === "committed" || afterSnapId !== beforeSnapId) {
 				getSharedCompactCoordinator().invalidatePrepared(ctx.sessionManager);
 			}
 			return undefined;
