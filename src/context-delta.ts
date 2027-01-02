@@ -17,12 +17,12 @@ type DeltaMessage = Required<Pick<HostMessage, "customType" | "display" | "attri
 type CarrierContent = Extract<AgentMessage, { role: "custom" | "developer" }>["content"];
 
 export interface DeltaStream {
-	atPrompt(ctx: DeltaContext, delta: Delta): { message: DeltaMessage } | undefined;
+	atPrompt(ctx: DeltaContext, delta: Delta, liveMessages?: readonly AgentMessage[]): { message: DeltaMessage } | undefined;
 	afterTools(ctx: DeltaContext, delta: Delta): { additionalContext: string } | undefined;
 	turnStarted(): void;
 }
 
-type Effective = { readonly kind: "absent" } | { readonly kind: "retracted" } | { readonly kind: "text"; readonly body: string };
+export type Effective = { readonly kind: "absent" } | { readonly kind: "retracted" } | { readonly kind: "text"; readonly body: string };
 
 const CLOSE = "\n</system-reminder>";
 
@@ -82,13 +82,17 @@ function carrierBlock(message: AgentMessage, source: string): Effective | undefi
 	return undefined;
 }
 
+export function inMessages(messages: readonly AgentMessage[], source: string): Effective {
+	let effective: Effective = { kind: "absent" };
+	for (const message of messages) effective = carrierBlock(message, source) ?? effective;
+	return effective;
+}
+
 /** The source's last block among the messages omp builds for the session's current model. */
 function inContext(ctx: DeltaContext, source: string): Effective {
 	const sessions = ctx.sessionManager;
 	const { messages } = buildSessionContext(sessions.getEntries(), sessions.getLeafId(), undefined, { model: ctx.model });
-	let effective: Effective = { kind: "absent" };
-	for (const message of messages) effective = carrierBlock(message, source) ?? effective;
-	return effective;
+	return inMessages(messages, source);
 }
 
 export function hasEffectiveBlock(ctx: DeltaContext, source: string): boolean {
@@ -122,8 +126,9 @@ function nextText(source: string, effective: Effective, wanted: Delta): string |
 export function createDeltaStream(source: string): DeltaStream {
 	let batch: Effective | undefined;
 	return {
-		atPrompt(ctx, delta) {
-			const text = nextText(source, inContext(ctx, source), delta);
+		atPrompt(ctx, delta, liveMessages) {
+			const effective = liveMessages !== undefined ? inMessages(liveMessages, source) : inContext(ctx, source);
+			const text = nextText(source, effective, delta);
 			if (text === undefined) return undefined;
 			return { message: { customType: source, content: text, display: false, attribution: "agent" } };
 		},
